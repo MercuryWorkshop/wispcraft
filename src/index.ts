@@ -24,6 +24,7 @@ export type AuthStore = {
 };
 
 export type TokenStore = {
+	id?: string;
 	username: string;
 	token: string;
 	ms: Token;
@@ -34,6 +35,33 @@ export let authstore: AuthStore = {
 	yggToken: "",
 	msToken: null,
 };
+
+let authGeneration = 0;
+const authChangeListeners: Array<() => void> = [];
+
+export function nextAuthGeneration(): number {
+	return ++authGeneration;
+}
+
+export function isCurrentAuthGeneration(gen: number): boolean {
+	return gen === authGeneration;
+}
+
+export function onAuthStateChange(listener: () => void) {
+	authChangeListeners.push(listener);
+}
+
+function notifyAuthStateChange() {
+	for (const listener of authChangeListeners) {
+		listener();
+	}
+}
+
+export function clearAuthStore() {
+	authstore.user = null;
+	authstore.yggToken = "";
+	authstore.msToken = null;
+}
 
 export function setWispUrl(wisp: string) {
 	const wispUrlUrl = new URL(wisp);
@@ -51,9 +79,14 @@ try {
 
 export function getLoggedInAccounts(): TokenStore[] | undefined {
 	const accounts = localStorage["wispcraft_accounts"];
-	if (accounts) {
-		return JSON.parse(accounts) as TokenStore[];
-	} else {
+	if (!accounts) {
+		return undefined;
+	}
+	try {
+		const parsed = JSON.parse(accounts);
+		return Array.isArray(parsed) ? (parsed as TokenStore[]) : undefined;
+	} catch (e) {
+		console.error("Failed to parse stored accounts:", e);
 		return undefined;
 	}
 }
@@ -78,57 +111,108 @@ function isToken(ms: unknown): ms is Token {
 	);
 }
 
-export function saveAccount(entry: TokenStore) {
+export function saveAccount(entry: TokenStore, previousUsername?: string) {
 	const accounts = getLoggedInAccounts() ?? [];
-	const existingAccount = accounts.findIndex(
-		(account) => account.username === entry.username
-	);
+	const matches = (account: TokenStore) =>
+		(Boolean(entry.id) && account.id === entry.id) ||
+		account.username === entry.username ||
+		(Boolean(previousUsername) && account.username === previousUsername);
+	const existingAccount = accounts.findIndex(matches);
 	if (existingAccount != -1) {
 		accounts.splice(existingAccount, 1, entry);
+		for (let i = accounts.length - 1; i > existingAccount; i--) {
+			if (matches(accounts[i])) {
+				accounts.splice(i, 1);
+			}
+		}
 	} else {
 		accounts.push(entry);
 	}
 	localStorage["wispcraft_accounts"] = JSON.stringify(accounts);
 }
 
-export async function authenticateAccount(account: TokenStore) {
+export async function authenticateAccount(
+	account: TokenStore,
+	shouldCommit: () => boolean = () => true
+) {
 	const msToken = isToken(account.ms) ? account.ms : null;
+	let currentToken = msToken;
+	let yggToken = account.token;
+	let user: UserInfo;
+
 	try {
-		authstore.msToken = msToken;
-		authstore.yggToken = account.token;
-		authstore.user = await getProfile(authstore.yggToken);
+		user = await getProfile(yggToken);
+		if (
+			msToken &&
+			(account.id !== user.id || account.username !== user.name)
+		) {
+			saveAccount(
+				{
+					id: user.id,
+					username: user.name,
+					token: yggToken,
+					ms: msToken,
+				},
+				account.username
+			);
+		}
 	} catch (e) {
-		if (!msToken) {
+		if (!currentToken) {
 			throw new Error(
 				"Stored account uses an outdated auth format. Please sign in again."
 			);
 		}
-		let currentToken = msToken;
 		if (currentToken.expires < Date.now()) {
 			currentToken = await refreshToken(currentToken.refresh);
+			yggToken = await minecraftAuth(currentToken.access);
+		} else {
+			try {
+				yggToken = await minecraftAuth(currentToken.access);
+			} catch {
+				currentToken = await refreshToken(currentToken.refresh);
+				yggToken = await minecraftAuth(currentToken.access);
+			}
 		}
-		const yggToken = await minecraftAuth(currentToken.access);
-		const user = await getProfile(yggToken);
+		user = await getProfile(yggToken);
+		saveAccount(
+			{
+				id: user.id,
+				username: user.name,
+				token: yggToken,
+				ms: currentToken,
+			},
+			account.username
+		);
+	}
+
+	if (shouldCommit()) {
 		authstore.msToken = currentToken;
 		authstore.yggToken = yggToken;
 		authstore.user = user;
-		saveAccount({
-			username: user.name,
-			token: yggToken,
-			ms: currentToken,
-		});
 	}
 }
 
 if (localStorage["wispcraft_accounts"]) {
 	const account = getLastUsedAccount();
 	if (account) {
-		authenticateAccount(account).catch((e) => {
-			console.error(e);
-			authstore.user = null;
-			authstore.yggToken = "";
-			authstore.msToken = null;
-		});
+		const startupGen = nextAuthGeneration();
+		authenticateAccount(account, () => isCurrentAuthGeneration(startupGen))
+			.then(() => {
+				if (!isCurrentAuthGeneration(startupGen) || !authstore.user) {
+					return;
+				}
+				localStorage["wispcraft_last_used_account"] = authstore.user.name;
+				notifyAuthStateChange();
+			})
+			.catch((e) => {
+				console.error(e);
+				if (!isCurrentAuthGeneration(startupGen)) {
+					return;
+				}
+				clearAuthStore();
+				localStorage["wispcraft_last_used_account"] = "no-account";
+				notifyAuthStateChange();
+			});
 	}
 }
 

@@ -2,7 +2,11 @@ import { DEFAULT_WISP_URL } from "./consts";
 import {
 	authenticateAccount,
 	authstore,
+	clearAuthStore,
 	getLoggedInAccounts,
+	isCurrentAuthGeneration,
+	nextAuthGeneration,
+	onAuthStateChange,
 	saveAccount,
 	TokenStore,
 	wispUrl,
@@ -393,21 +397,50 @@ export function createUI() {
 		wispInput.value = localStorage["wispcraft_wispurl"] as string;
 	}
 
-	if (localStorage["wispcraft_accounts"]) {
-		const accounts = getLoggedInAccounts();
-		if (accounts) {
-			for (const account of accounts) {
-				const option = document.createElement("option");
-				option.value = account.username;
-				option.innerText = account.username;
-				accountSelect.add(option);
-			}
-		}
-	}
+	const setAccountError = (error: unknown) => {
+		accountStatus.textContent = "An error occurred: ";
+		const code = document.createElement("code");
+		code.textContent = error instanceof Error ? error.message : String(error);
+		accountStatus.appendChild(code);
+	};
 
-	if (localStorage["wispcraft_last_used_account"]) {
-		accountSelect.value = localStorage["wispcraft_last_used_account"];
-	}
+	const renderAccountOptions = (preferredValue?: string) => {
+		while (accountSelect.options.length > 2) {
+			accountSelect.remove(2);
+		}
+		const accounts = getLoggedInAccounts() ?? [];
+		for (const account of accounts) {
+			const option = document.createElement("option");
+			option.value = account.username;
+			option.innerText = account.username;
+			accountSelect.add(option);
+		}
+
+		const targetValue =
+			preferredValue ?? localStorage["wispcraft_last_used_account"];
+		const hasTarget =
+			typeof targetValue === "string" &&
+			Array.from(accountSelect.options).some(
+				(opt) => !opt.disabled && opt.value === targetValue
+			);
+
+		if (hasTarget) {
+			accountSelect.value = targetValue;
+		} else if (targetValue) {
+			accountSelect.value = "no-account";
+			localStorage["wispcraft_last_used_account"] = "no-account";
+		}
+
+		removeButton.disabled =
+			!accountSelect.value ||
+			accountSelect.value === "no-account" ||
+			accountSelect.selectedOptions[0]?.disabled === true;
+	};
+
+	renderAccountOptions();
+	onAuthStateChange(() => {
+		renderAccountOptions(authstore.user?.name ?? "no-account");
+	});
 
 	let saveTi: any = -1;
 
@@ -467,55 +500,81 @@ export function createUI() {
 	};
 
 	accountSelect.onchange = async () => {
-		if (accountSelect.value === "no-account") {
-			authstore.user = null;
-			authstore.yggToken = "";
-			authstore.msToken = null;
+		const gen = nextAuthGeneration();
+		const selectedUsername = accountSelect.value;
+
+		if (!selectedUsername || selectedUsername === "no-account") {
+			clearAuthStore();
 			localStorage["wispcraft_last_used_account"] = "no-account";
 			removeButton.disabled = true;
+			if (!addButton.disabled) {
+				accountStatus.textContent = "";
+			}
 			return;
 		}
+
 		const account = getLoggedInAccounts()?.find(
-			(acc) => acc.username === accountSelect.value
+			(acc) => acc.username === selectedUsername
 		);
-		if (account) {
-			try {
-				await authenticateAccount(account);
-				localStorage["wispcraft_last_used_account"] = authstore.user!.name;
-				removeButton.disabled = false;
+		if (!account) {
+			clearAuthStore();
+			localStorage["wispcraft_last_used_account"] = "no-account";
+			renderAccountOptions("no-account");
+			return;
+		}
+
+		removeButton.disabled = true;
+		if (!addButton.disabled) {
+			accountStatus.textContent = "Authenticating...";
+		}
+
+		try {
+			await authenticateAccount(account, () => isCurrentAuthGeneration(gen));
+			if (!isCurrentAuthGeneration(gen)) {
 				return;
-			} catch (e) {
-				console.error(e);
-				removeAcc();
+			}
+			const username = authstore.user!.name;
+			localStorage["wispcraft_last_used_account"] = username;
+			renderAccountOptions(username);
+			if (!addButton.disabled) {
+				accountStatus.textContent = "";
+			}
+		} catch (e) {
+			console.error(e);
+			if (!isCurrentAuthGeneration(gen)) {
+				return;
+			}
+			clearAuthStore();
+			localStorage["wispcraft_last_used_account"] = "no-account";
+			renderAccountOptions("no-account");
+			if (!addButton.disabled) {
+				setAccountError(e);
 			}
 		}
-		accountSelect.value = "no-account";
-		authstore.user = null;
-		authstore.yggToken = "";
-		authstore.msToken = null;
-		localStorage["wispcraft_last_used_account"] = "no-account";
-		removeButton.disabled = true;
 	};
 
 	const removeAcc = () => {
-		if (accountSelect.value === "no-account") {
+		const selectedUsername = accountSelect.value;
+		if (!selectedUsername || selectedUsername === "no-account") {
 			return;
 		}
-		const localAuthStore = localStorage["wispcraft_accounts"];
-		if (!localAuthStore) {
-			return;
+		nextAuthGeneration();
+		const accounts = getLoggedInAccounts();
+		if (accounts) {
+			const existingAccount = accounts.findIndex(
+				(account) => account.username === selectedUsername
+			);
+			if (existingAccount != -1) {
+				accounts.splice(existingAccount, 1);
+				localStorage["wispcraft_accounts"] = JSON.stringify(accounts);
+			}
 		}
-		const accounts = JSON.parse(localAuthStore);
-		const existingAccount = accounts.findIndex(
-			(account: { username: string | undefined }) =>
-				account.username === accountSelect.value
-		);
-		if (existingAccount == -1) {
-			return;
+		clearAuthStore();
+		localStorage["wispcraft_last_used_account"] = "no-account";
+		renderAccountOptions("no-account");
+		if (!addButton.disabled) {
+			accountStatus.textContent = "";
 		}
-		accounts.splice(existingAccount, 1);
-		localStorage["wispcraft_accounts"] = JSON.stringify(accounts);
-		accountSelect.remove(accountSelect.selectedIndex);
 	};
 
 	removeButton.onclick = removeAcc;
@@ -524,7 +583,7 @@ export function createUI() {
 		try {
 			addButton.disabled = true;
 			const res = await startDeviceCodeAuth();
-			accountStatus.innerHTML = `Scan QR Code or click <a id="mslink" href="javascript:void(0)" target="_blank">this link</a> and use code <input id="auth_code" class="input" style="width:8em;text-align:center;" type="text" readonly value="${res.code}" /> for logging in.<br /><br />${res.qr_svg}<br />`;
+			accountStatus.innerHTML = `Scan QR Code or click <a id="mslink" href="#">this link</a> and use code <input id="auth_code" class="input" style="width:8em;text-align:center;" type="text" readonly value="${res.code}" /> for logging in.<br /><br />${res.qr_svg}<br />`;
 			const authCodeBox = document.querySelector(
 				"#auth_code"
 			) as HTMLInputElement;
@@ -535,39 +594,41 @@ export function createUI() {
 			};
 
 			accountStatus.querySelector<HTMLAnchorElement>("#mslink")!.onclick =
-				async () => {
+				async (e) => {
+					e.preventDefault();
 					const auth = window.open(res.link_url, "", "height=500,width=350");
-					await res.token;
-					auth?.close();
+					try {
+						await res.token;
+					} catch {
+						// Handled by the main addButton flow
+					} finally {
+						auth?.close();
+					}
 				};
-			const token = await res.token;
-			accountStatus.innerHTML = "Authenticating...";
+			const msToken = await res.token;
+			accountStatus.textContent = "Authenticating...";
 
-			authstore.msToken = token;
-			authstore.yggToken = await minecraftAuth(authstore.msToken.access);
-			authstore.user = await getProfile(authstore.yggToken);
+			const yggToken = await minecraftAuth(msToken.access);
+			const user = await getProfile(yggToken);
 			const newAccEntry: TokenStore = {
-				username: authstore.user.name,
-				token: authstore.yggToken,
-				ms: authstore.msToken,
+				id: user.id,
+				username: user.name,
+				token: yggToken,
+				ms: msToken,
 			};
 			saveAccount(newAccEntry);
-			const hasOption = Array.from(accountSelect.options).some(
-				(opt) => opt.value === authstore.user!.name
-			);
-			if (!hasOption) {
-				const selector = document.createElement("option");
-				selector.value = authstore.user.name;
-				selector.innerText = authstore.user.name;
-				accountSelect.add(selector);
-			}
-			accountStatus.innerHTML = "";
-			accountSelect.value = authstore.user.name;
-			removeButton.disabled = false;
+
+			nextAuthGeneration();
+			authstore.msToken = msToken;
+			authstore.yggToken = yggToken;
+			authstore.user = user;
+			localStorage["wispcraft_last_used_account"] = user.name;
+
+			renderAccountOptions(user.name);
+			accountStatus.textContent = "";
 			addButton.disabled = false;
-			localStorage["wispcraft_last_used_account"] = authstore.user.name;
 		} catch (e) {
-			accountStatus.innerHTML = `An error occured: <code>${new String(e).toString()}</code>`;
+			setAccountError(e);
 			addButton.disabled = false;
 		}
 	};
