@@ -1,7 +1,11 @@
 import encodeQR from "qr";
 import { epoxyFetch } from "./connection/epoxy";
+import { generateProofKey, randomUUID } from "./auth_crypto";
 
-const CLIENT_ID = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
+const CLIENT_ID = "00000000402b5328";
+const LIVE_SCOPE = "service::user.auth.xboxlive.com::MBI_SSL";
+const LIVE_DEVICE_CODE_URL = "https://login.live.com/oauth20_connect.srf";
+const LIVE_TOKEN_URL = "https://login.live.com/oauth20_token.srf";
 
 interface DeviceCodeResponse {
 	device_code: string;
@@ -16,19 +20,139 @@ interface OAuthResponse {
 	token_type: string;
 	expires_in: number;
 	scope: string;
-	refresh_token: string;
+	refresh_token?: string;
+}
+
+interface AuthErrorResponse {
+	error?: string;
+	error_description?: string;
+	errorMessage?: string;
+	Message?: string;
+	XErr?: number;
+}
+
+function authErrorMessage(json: AuthErrorResponse): string {
+	if (json.XErr) {
+		switch (json.XErr) {
+			case 2148916227:
+				return "xsts says this account is banned from xbox";
+			case 2148916229:
+				return "xsts says this account needs permission from its family organizer";
+			case 2148916233:
+				return "xsts says this account does not have a xbox account";
+			case 2148916234:
+				return "xsts says this account must accept the Xbox terms of service";
+			case 2148916235:
+				return "xsts says xbox live is not available in this account's country";
+			case 2148916236:
+			case 2148916237:
+				return "xsts says this account needs adult verification";
+			case 2148916238:
+				return "xsts says this account is under 18 and needs to be added to a family";
+			default:
+				return `xsts error: ${json.XErr}`;
+		}
+	}
+	return [json.error, json.error_description, json.errorMessage, json.Message]
+		.filter((message) => typeof message === "string" && message.length > 0)
+		.join(": ");
+}
+
+async function authRequest<T>(
+	context: string,
+	url: string,
+	options?: RequestInit,
+	allowedErrors: readonly string[] = [],
+	onResponse?: (response: Response) => void
+): Promise<T> {
+	let res: Response;
+	try {
+		res = await epoxyFetch(url, options);
+	} catch (error) {
+		throw new Error(
+			`${context} failed: ${error instanceof Error ? error.message : String(error)}`,
+			{ cause: error }
+		);
+	}
+	onResponse?.(res);
+
+	const status = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+	// Xbox can return its error code in a header with an empty response body.
+	const xboxError = Number(res.headers.get("x-err"));
+	if (!res.ok && xboxError) {
+		throw new Error(
+			`${context} failed (${status}): ${authErrorMessage({ XErr: xboxError })}`
+		);
+	}
+	let json: unknown;
+	try {
+		json = await res.json();
+	} catch (error) {
+		throw new Error(`${context} failed (${status}): invalid JSON response.`, {
+			cause: error,
+		});
+	}
+	if (!json || typeof json !== "object" || Array.isArray(json)) {
+		throw new Error(`${context} failed (${status}): invalid response.`);
+	}
+
+	const data = json as AuthErrorResponse;
+	// Device-code polling uses HTTP 400 while waiting for the user to sign in.
+	const allowedError =
+		(res.ok || res.status === 400) &&
+		typeof data.error === "string" &&
+		allowedErrors.includes(data.error);
+	if ((!res.ok || data.error || data.XErr) && !allowedError) {
+		const message = authErrorMessage(data);
+		throw new Error(
+			`${context} failed (${status})${message ? `: ${message}` : "."}`
+		);
+	}
+	return json as T;
+}
+
+export interface Token {
+	access: string;
+	expires: number;
+	refresh: string;
 }
 
 interface DeviceCodeResult {
 	url: string;
 	code: string;
-	token: Promise<string>;
+	token: Promise<Token>;
+}
+
+function convertOAuthResponse(
+	res: OAuthResponse,
+	previousRefresh?: string
+): Token {
+	const refresh = res.refresh_token ?? previousRefresh;
+	if (
+		typeof res.access_token !== "string" ||
+		!res.access_token ||
+		typeof refresh !== "string" ||
+		!refresh ||
+		!Number.isFinite(res.expires_in) ||
+		res.expires_in <= 0
+	) {
+		throw new Error(
+			"Microsoft authentication returned incomplete token information."
+		);
+	}
+	return {
+		access: res.access_token,
+		refresh,
+		expires: Date.now() + res.expires_in * 1000,
+	};
 }
 
 export async function deviceCodeAuth(): Promise<DeviceCodeResult> {
-	// TOOD: Type
-	const deviceCodeRes = await epoxyFetch(
-		"https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
+	const requestedAt = Date.now();
+	let cookie = "";
+	const deviceCodeData = await authRequest<DeviceCodeResponse>(
+		"Microsoft device code request",
+		LIVE_DEVICE_CODE_URL,
 		{
 			method: "POST",
 			headers: {
@@ -36,57 +160,96 @@ export async function deviceCodeAuth(): Promise<DeviceCodeResult> {
 			},
 			body: new URLSearchParams({
 				client_id: CLIENT_ID,
-				scope: "XboxLive.signin offline_access",
+				scope: LIVE_SCOPE,
+				response_type: "device_code",
 			}).toString(),
+		},
+		[],
+		(response) => {
+			// Epoxy transports HTTP outside browser fetch's cookie handling.
+			const cookies = response.headers.getSetCookie?.();
+			cookie = (
+				cookies?.length ? cookies : [response.headers.get("set-cookie") ?? ""]
+			)
+				.map((value) => value.split(";", 1)[0])
+				.filter(Boolean)
+				.join("; ");
 		}
 	);
 
-	const deviceCodeData: DeviceCodeResponse = await deviceCodeRes.json();
-	const { device_code, user_code, verification_uri, interval } = deviceCodeData;
+	const { device_code, user_code, verification_uri, interval, expires_in } =
+		deviceCodeData;
 
-	if (!device_code || !user_code || !verification_uri) {
+	if (
+		!device_code ||
+		!user_code ||
+		!verification_uri ||
+		!Number.isFinite(interval) ||
+		interval <= 0 ||
+		!Number.isFinite(expires_in) ||
+		expires_in <= 0
+	) {
 		throw new Error("Failed to obtain device code information.");
 	}
 	const tokenGenerator = async () => {
-		// poll the token endpoint until the user completes the authentication
-		let tokenData: OAuthResponse | null = null;
+		const expiresAt = requestedAt + expires_in * 1000;
+		let pollIntervalMs = interval * 1000;
 
-		interface TokenPollingResponse {
-			access_token?: string;
-			error?: string;
-		}
-
-		while (!tokenData?.access_token) {
-			const tokenRes = await epoxyFetch(
-				"https://login.microsoftonline.com/consumers/oauth2/v2.0/token",
+		while (Date.now() < expiresAt) {
+			await new Promise((resolve) =>
+				setTimeout(resolve, Math.min(pollIntervalMs, expiresAt - Date.now()))
+			);
+			if (Date.now() >= expiresAt) break;
+			const pollingResponse = await authRequest<
+				OAuthResponse & AuthErrorResponse
+			>(
+				"Microsoft token polling",
+				`${LIVE_TOKEN_URL}?client_id=${CLIENT_ID}`,
 				{
 					method: "POST",
 					headers: {
 						"Content-Type": "application/x-www-form-urlencoded",
+						...(cookie ? { Cookie: cookie } : {}),
 					},
 					body: new URLSearchParams({
 						client_id: CLIENT_ID,
 						grant_type: "urn:ietf:params:oauth:grant-type:device_code",
 						device_code: device_code,
 					}).toString(),
-				}
+				},
+				["authorization_pending", "slow_down"]
 			);
 
-			const pollingResponse: TokenPollingResponse = await tokenRes.json();
-
 			if (pollingResponse.access_token) {
-				tokenData = pollingResponse as OAuthResponse;
-			} else if (pollingResponse.error === "authorization_pending") {
-				// user has not completed the authentication yet; wait for the interval
-				await new Promise((resolve) => setTimeout(resolve, interval * 1000));
-			} else {
-				throw new Error(`Polling failed with error: ${pollingResponse.error}`);
+				return convertOAuthResponse(pollingResponse);
+			} else if (pollingResponse.error === "slow_down") {
+				pollIntervalMs += 5000;
+			} else if (pollingResponse.error !== "authorization_pending") {
+				throw new Error("Microsoft token polling did not return a token.");
 			}
 		}
 
-		return tokenData.access_token;
+		throw new Error("Microsoft sign-in code expired. Please sign in again.");
 	};
 	return { url: verification_uri, code: user_code, token: tokenGenerator() };
+}
+
+export async function refreshToken(refresh: string): Promise<Token> {
+	const json = await authRequest<OAuthResponse>(
+		"Microsoft token refresh",
+		LIVE_TOKEN_URL,
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				client_id: CLIENT_ID,
+				scope: LIVE_SCOPE,
+				grant_type: "refresh_token",
+				refresh_token: refresh,
+			}).toString(),
+		}
+	);
+	return convertOAuthResponse(json, refresh);
 }
 
 type AuthCodeResult = DeviceCodeResult & {
@@ -110,93 +273,109 @@ export async function startDeviceCodeAuth(): Promise<AuthCodeResult> {
 	};
 }
 
-async function xboxAuth(msToken: string): Promise<string> {
-	const res = await epoxyFetch(
-		"https://user.auth.xboxlive.com/user/authenticate",
-		{
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "application/json",
-			},
-			method: "POST",
-			body: `{
-			"Properties": {
-				"AuthMethod": "RPS",
-				"SiteName": "user.auth.xboxlive.com",
-				"RpsTicket": "d=${msToken}"
-			},
-			"RelyingParty": "http://auth.xboxlive.com",
-			"TokenType": "JWT"
- 		}`,
-		}
+async function signedXboxRequest<T>(
+	context: string,
+	url: string,
+	payload: object,
+	sign: (message: Uint8Array) => Promise<Uint8Array>,
+	contractVersion?: string
+): Promise<T> {
+	const body = JSON.stringify(payload);
+	// Xbox signature policy 1: big-endian version and Windows FILETIME, then
+	// NUL-delimited HTTP method, path, authorization header (empty), and UTF-8 body.
+	const timestamp = BigInt(Date.now()) * 10000n + 116444736000000000n;
+	const fields = new TextEncoder().encode(
+		`POST\0${new URL(url).pathname}\0\0${body}\0`
 	);
-	const json = await res.json();
-	if (!json["Token"]) throw new Error("xbox live did not return a token");
-
-	return json["Token"];
+	const message = new Uint8Array(14 + fields.length);
+	const messageView = new DataView(message.buffer);
+	messageView.setUint32(0, 1);
+	messageView.setBigUint64(5, timestamp);
+	message.set(fields, 14);
+	// WebCrypto returns the fixed-width r || s signature Xbox expects (not DER).
+	const signature = await sign(message);
+	const header = new Uint8Array(12 + signature.length);
+	const headerView = new DataView(header.buffer);
+	headerView.setUint32(0, 1);
+	headerView.setBigUint64(4, timestamp);
+	header.set(signature, 12);
+	return authRequest<T>(context, url, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Accept: "application/json",
+			Signature: btoa(String.fromCharCode(...header)),
+			...(contractVersion ? { "x-xbl-contract-version": contractVersion } : {}),
+		},
+		body,
+	});
 }
 
-async function xstsAuth(
-	xboxToken: string
+async function sisuAuth(
+	msToken: string
 ): Promise<{ token: string; userHash: string }> {
-	const res = await epoxyFetch(
-		"https://xsts.auth.xboxlive.com/xsts/authorize",
+	// The same proof key signs device authentication and SISU authorization.
+	// The private key stays in memory and is never exported or persisted.
+	const { proofKey, sign } = await generateProofKey();
+	const device = await signedXboxRequest<{ Token?: string }>(
+		"Xbox device authentication",
+		"https://device.auth.xboxlive.com/device/authenticate",
 		{
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "application/json",
+			Properties: {
+				AuthMethod: "ProofOfPossession",
+				Id: `{${randomUUID()}}`,
+				DeviceType: "Win32",
+				SerialNumber: `{${randomUUID()}}`,
+				Version: "0.0.0",
+				ProofKey: proofKey,
 			},
-			method: "POST",
-			body: JSON.stringify({
-				Properties: {
-					SandboxId: "RETAIL",
-					UserTokens: [xboxToken],
-				},
-				RelyingParty: "rp://api.minecraftservices.com/",
-				TokenType: "JWT",
-			}),
-		}
+			RelyingParty: "http://auth.xboxlive.com",
+			TokenType: "JWT",
+		},
+		sign,
+		"1"
 	);
-	const json = await res.json();
-
-	const xboxError = json["XErr"];
-	if (xboxError) {
-		switch (xboxError) {
-			case 2148916227:
-				throw new Error("xsts says this account is banned from xbox");
-			case 2148916233:
-				throw new Error("xsts says this account does not have a xbox account");
-			case 2148916235:
-				throw new Error(
-					"xsts says xbox live is not available in this account's country"
-				);
-			case 2148916236:
-			case 2148916237:
-				throw new Error("xsts says this account needs adult verification");
-			case 2148916238:
-				throw new Error(
-					"xsts says this account is under 18 and needs to be added to a family"
-				);
-			case 2148916262:
-			default:
-				throw new Error(`xsts error: ${xboxError}`);
-		}
+	if (typeof device.Token !== "string" || !device.Token) {
+		throw new Error("Xbox device authentication did not return a token.");
 	}
-
-	const token = json["Token"];
-	if (!token) throw new Error("xsts did not return a token");
-	let userHash: string;
-	try {
-		userHash = json["DisplayClaims"]["xui"][0]["uhs"];
-	} catch (err) {
-		throw new Error("xsts did not return user hash");
+	const sisu = await signedXboxRequest<{
+		AuthorizationToken?: {
+			Token?: string;
+			DisplayClaims?: { xui?: { uhs?: string }[] };
+		};
+	}>(
+		"Xbox SISU authorization",
+		"https://sisu.xboxlive.com/authorize",
+		{
+			AccessToken: `t=${msToken}`,
+			AppId: CLIENT_ID,
+			DeviceToken: device.Token,
+			Sandbox: "RETAIL",
+			UseModernGamertag: true,
+			SiteName: "user.auth.xboxlive.com",
+			RelyingParty: "rp://api.minecraftservices.com/",
+			ProofKey: proofKey,
+		},
+		sign
+	);
+	const token = sisu.AuthorizationToken?.Token;
+	const userHash = sisu.AuthorizationToken?.DisplayClaims?.xui?.[0]?.uhs;
+	if (
+		typeof token !== "string" ||
+		!token ||
+		typeof userHash !== "string" ||
+		!userHash
+	) {
+		throw new Error(
+			"Xbox SISU authorization did not return a token and user hash."
+		);
 	}
-
 	return { token, userHash };
 }
 
 async function mcAuth(xstsToken: string, xstsHash: string): Promise<string> {
-	const res = await epoxyFetch(
+	const json = await authRequest<{ access_token?: string }>(
+		"Minecraft authentication",
 		"https://api.minecraftservices.com/authentication/login_with_xbox",
 		{
 			headers: {
@@ -209,15 +388,18 @@ async function mcAuth(xstsToken: string, xstsHash: string): Promise<string> {
 			}),
 		}
 	);
-	const json = await res.json();
 	const token = json["access_token"];
 	if (!token) throw new Error("minecraft did not return a token");
+
+	if (!(await checkOwnership(token)))
+		throw new Error("account does not own minecraft");
 
 	return token;
 }
 
 export async function checkOwnership(mcToken: string): Promise<boolean> {
-	const res = await epoxyFetch(
+	const json = await authRequest<{ items?: { name: string }[] }>(
+		"Minecraft ownership check",
 		"https://api.minecraftservices.com/entitlements/mcstore",
 		{
 			headers: {
@@ -225,12 +407,12 @@ export async function checkOwnership(mcToken: string): Promise<boolean> {
 			},
 		}
 	);
-	const json = await res.json();
-	return (
-		json.items?.some(
-			(item: { name: string }) =>
-				item.name === "product_minecraft" || item.name === "game_minecraft"
-		) ?? false
+	if (!Array.isArray(json.items)) {
+		throw new Error("Minecraft ownership check did not return entitlements.");
+	}
+	return json.items.some(
+		(item) =>
+			item.name === "product_minecraft" || item.name === "game_minecraft"
 	);
 }
 
@@ -254,7 +436,8 @@ export interface CapeInfo extends AccessoryInfo {
 }
 
 export async function getProfile(mcToken: string): Promise<UserInfo> {
-	const res = await epoxyFetch(
+	const json = await authRequest<UserInfo>(
+		"Minecraft profile request",
 		"https://api.minecraftservices.com/minecraft/profile",
 		{
 			headers: {
@@ -262,7 +445,6 @@ export async function getProfile(mcToken: string): Promise<UserInfo> {
 			},
 		}
 	);
-	const json = await res.json();
 	if (!json["id"] || !json["name"])
 		throw new Error("mc did not return a profile");
 
@@ -270,8 +452,7 @@ export async function getProfile(mcToken: string): Promise<UserInfo> {
 }
 
 export async function minecraftAuth(msToken: string): Promise<string> {
-	const xboxToken = await xboxAuth(msToken);
-	const xstsInfo = await xstsAuth(xboxToken);
+	const xstsInfo = await sisuAuth(msToken);
 	return mcAuth(xstsInfo.token, xstsInfo.userHash);
 }
 
@@ -280,18 +461,15 @@ export async function joinServer(
 	digest: string,
 	uuid: string
 ) {
-	const res = await epoxyFetch(
-		"https://sessionserver.mojang.com/session/minecraft/join",
-		{
-			headers: {
-				"Content-Type": "application/json",
-			},
-			method: "POST",
-			body: JSON.stringify({
-				selectedProfile: uuid,
-				serverId: digest,
-				accessToken: mcToken,
-			}),
-		}
-	);
+	await epoxyFetch("https://sessionserver.mojang.com/session/minecraft/join", {
+		headers: {
+			"Content-Type": "application/json",
+		},
+		method: "POST",
+		body: JSON.stringify({
+			selectedProfile: uuid,
+			serverId: digest,
+			accessToken: mcToken,
+		}),
+	});
 }

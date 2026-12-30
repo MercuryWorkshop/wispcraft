@@ -3,6 +3,8 @@ import {
 	startDeviceCodeAuth,
 	getProfile,
 	minecraftAuth,
+	refreshToken,
+	Token,
 	UserInfo,
 } from "./auth";
 import { epoxyFetch, initWisp } from "./connection/epoxy";
@@ -18,19 +20,19 @@ export let wispUrl: string =
 export type AuthStore = {
 	user: UserInfo | null;
 	yggToken: string;
-	msToken: string;
+	msToken: Token | null;
 };
 
 export type TokenStore = {
 	username: string;
 	token: string;
-	ms: string;
+	ms: Token;
 };
 
 export let authstore: AuthStore = {
 	user: null,
 	yggToken: "",
-	msToken: "",
+	msToken: null,
 };
 
 export function setWispUrl(wisp: string) {
@@ -66,19 +68,67 @@ export function getLastUsedAccount(): TokenStore | undefined {
 	}
 }
 
+function isToken(ms: unknown): ms is Token {
+	return (
+		typeof ms === "object" &&
+		ms !== null &&
+		typeof (ms as Token).access === "string" &&
+		typeof (ms as Token).refresh === "string" &&
+		typeof (ms as Token).expires === "number"
+	);
+}
+
+export function saveAccount(entry: TokenStore) {
+	const accounts = getLoggedInAccounts() ?? [];
+	const existingAccount = accounts.findIndex(
+		(account) => account.username === entry.username
+	);
+	if (existingAccount != -1) {
+		accounts.splice(existingAccount, 1, entry);
+	} else {
+		accounts.push(entry);
+	}
+	localStorage["wispcraft_accounts"] = JSON.stringify(accounts);
+}
+
+export async function authenticateAccount(account: TokenStore) {
+	const msToken = isToken(account.ms) ? account.ms : null;
+	try {
+		authstore.msToken = msToken;
+		authstore.yggToken = account.token;
+		authstore.user = await getProfile(authstore.yggToken);
+	} catch (e) {
+		if (!msToken) {
+			throw new Error(
+				"Stored account uses an outdated auth format. Please sign in again."
+			);
+		}
+		let currentToken = msToken;
+		if (currentToken.expires < Date.now()) {
+			currentToken = await refreshToken(currentToken.refresh);
+		}
+		const yggToken = await minecraftAuth(currentToken.access);
+		const user = await getProfile(yggToken);
+		authstore.msToken = currentToken;
+		authstore.yggToken = yggToken;
+		authstore.user = user;
+		saveAccount({
+			username: user.name,
+			token: yggToken,
+			ms: currentToken,
+		});
+	}
+}
+
 if (localStorage["wispcraft_accounts"]) {
 	const account = getLastUsedAccount();
 	if (account) {
-		(async () => {
-			try {
-				authstore.msToken = account.ms;
-				authstore.yggToken = account.token;
-				authstore.user = await getProfile(authstore.yggToken);
-			} catch (e) {
-				authstore.yggToken = await minecraftAuth(authstore.msToken);
-				authstore.user = await getProfile(authstore.yggToken);
-			}
-		})();
+		authenticateAccount(account).catch((e) => {
+			console.error(e);
+			authstore.user = null;
+			authstore.yggToken = "";
+			authstore.msToken = null;
+		});
 	}
 }
 

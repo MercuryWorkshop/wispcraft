@@ -1,8 +1,9 @@
 import { DEFAULT_WISP_URL } from "./consts";
 import {
+	authenticateAccount,
 	authstore,
-	getLastUsedAccount,
 	getLoggedInAccounts,
+	saveAccount,
 	TokenStore,
 	wispUrl,
 } from ".";
@@ -469,22 +470,18 @@ export function createUI() {
 		if (accountSelect.value === "no-account") {
 			authstore.user = null;
 			authstore.yggToken = "";
+			authstore.msToken = null;
 			localStorage["wispcraft_last_used_account"] = "no-account";
 			removeButton.disabled = true;
 			return;
 		}
-		const account = getLastUsedAccount();
+		const account = getLoggedInAccounts()?.find(
+			(acc) => acc.username === accountSelect.value
+		);
 		if (account) {
 			try {
-				try {
-					authstore.msToken = account.ms;
-					authstore.yggToken = account.token;
-					authstore.user = await getProfile(authstore.yggToken);
-				} catch (e) {
-					authstore.yggToken = await minecraftAuth(authstore.msToken);
-					authstore.user = await getProfile(authstore.yggToken);
-				}
-				localStorage["wispcraft_last_used_account"] = authstore.user.name;
+				await authenticateAccount(account);
+				localStorage["wispcraft_last_used_account"] = authstore.user!.name;
 				removeButton.disabled = false;
 				return;
 			} catch (e) {
@@ -495,6 +492,7 @@ export function createUI() {
 		accountSelect.value = "no-account";
 		authstore.user = null;
 		authstore.yggToken = "";
+		authstore.msToken = null;
 		localStorage["wispcraft_last_used_account"] = "no-account";
 		removeButton.disabled = true;
 	};
@@ -542,40 +540,30 @@ export function createUI() {
 					await res.token;
 					auth?.close();
 				};
-			await res.token;
+			const token = await res.token;
 			accountStatus.innerHTML = "Authenticating...";
 
-			const token = await res.token;
 			authstore.msToken = token;
-			authstore.yggToken = await minecraftAuth(authstore.msToken);
+			authstore.yggToken = await minecraftAuth(authstore.msToken.access);
 			authstore.user = await getProfile(authstore.yggToken);
-			const localAuthStore = localStorage["wispcraft_accounts"];
-			const newAccEntry = {
+			const newAccEntry: TokenStore = {
 				username: authstore.user.name,
 				token: authstore.yggToken,
 				ms: authstore.msToken,
-			} as TokenStore;
-			if (!localAuthStore) {
-				localStorage["wispcraft_accounts"] = JSON.stringify([newAccEntry]);
-			} else {
-				const accounts = JSON.parse(localAuthStore);
-				const existingAccount = accounts.findIndex(
-					(account: { username: string | undefined }) =>
-						account.username === authstore.user?.name
-				);
-				if (existingAccount != -1) {
-					accounts.splice(existingAccount, 1, newAccEntry);
-				} else {
-					accounts.push(newAccEntry);
-				}
-				localStorage["wispcraft_accounts"] = JSON.stringify(accounts);
+			};
+			saveAccount(newAccEntry);
+			const hasOption = Array.from(accountSelect.options).some(
+				(opt) => opt.value === authstore.user!.name
+			);
+			if (!hasOption) {
+				const selector = document.createElement("option");
+				selector.value = authstore.user.name;
+				selector.innerText = authstore.user.name;
+				accountSelect.add(selector);
 			}
-			const selector = document.createElement("option");
-			selector.value = authstore.user.name;
-			selector.innerText = authstore.user.name;
-			accountSelect.add(selector);
 			accountStatus.innerHTML = "";
 			accountSelect.value = authstore.user.name;
+			removeButton.disabled = false;
 			addButton.disabled = false;
 			localStorage["wispcraft_last_used_account"] = authstore.user.name;
 		} catch (e) {
