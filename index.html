@@ -200,7 +200,11 @@
 						}
 						const script = doc.createElement("script");
 						script.type = "text/javascript";
-						script.textContent = atob(getWispcraftBundle());
+						script.textContent = new TextDecoder().decode(
+							Uint8Array.from(atob(getWispcraftBundle()), (c) =>
+								c.charCodeAt(0)
+							)
+						);
 						doc.head.prepend(script);
 						const finalContent = doc.documentElement.outerHTML;
 						const blob = new Blob([finalContent], {
