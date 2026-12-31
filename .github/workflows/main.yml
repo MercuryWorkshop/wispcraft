@@ -1,7 +1,22 @@
 name: CI
-
-on: [push, pull_request, workflow_dispatch]
-
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+    paths-ignore: &ci_ignore_paths
+      - ".zed/**"
+      - ".vscode/**"
+      - "README.md"
+      # Formatters
+      - ".editorconfig"
+      - "eslint.config.js"
+      - "prettier.config.js"
+  pull_request:
+    paths-ignore: *ci_ignore_paths
+  workflow_dispatch:
+    
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -68,8 +83,9 @@ jobs:
           name: wispcraft
           path: dist
 
-      - name: Release to GitHub
+      - name: Release to GitHub (unstable build)
         uses: ncipollo/release-action@v1
+        if: github.ref == 'refs/heads/main'
         with:
           name: Continuous Build
           tag: latest
@@ -77,3 +93,15 @@ jobs:
           body: "${{ github.event.head_commit.url }} ${{ github.event.head_commit.message }}"
           artifacts: "dist/*.js,dist/*.js.map,dist/*.html"
           prerelease: true
+          
+      - name: Release to GitHub (tagged build)
+        uses: ncipollo/release-action@v1
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: "${{ github.ref_name }}"
+          tag: "${{ github.ref_name }}"
+          body: "[${{ github.ref_name }}](${{ github.server_url }}/${{ github.repository }}/tree/${{ github.ref_name }})"
+          artifacts: "dist/*.js,dist/*.js.map,dist/*.html"
+          generateReleaseNotes: true
+          makeLatest: true
+          draft: true
