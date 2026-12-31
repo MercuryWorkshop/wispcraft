@@ -26,15 +26,30 @@ class WispWS extends EventTarget {
 	}
 
 	start() {
-		this.inner.forward(() => {
-			this.readyState = WebSocket.OPEN;
-			this.dispatchEvent(new Event("open"));
-		});
+		this.inner
+			.forward(() => {
+				if (this.readyState !== WebSocket.CONNECTING) return;
+				this.readyState = WebSocket.OPEN;
+				this.dispatchEvent(new Event("open"));
+			})
+			.catch((err) => {
+				console.error(err);
+				if (this.readyState !== WebSocket.CLOSED) {
+					this.dispatchEvent(new Event("error"));
+				}
+				this.inner.close();
+			});
 		(async () => {
 			try {
 				while (true) {
 					const { done, value } = await this.inner.eaglerOut.read();
 					if (done || !value) break;
+					if (
+						this.readyState === WebSocket.CLOSING ||
+						this.readyState === WebSocket.CLOSED
+					) {
+						break;
+					}
 
 					this.dispatchEvent(
 						new MessageEvent("message", {
@@ -42,17 +57,28 @@ class WispWS extends EventTarget {
 						})
 					);
 				}
-				this.readyState = WebSocket.CLOSING;
-				this.dispatchEvent(new Event("close"));
-				this.readyState = WebSocket.CLOSED;
 			} catch (err) {
 				console.error(err);
-				this.dispatchEvent(new Event("error"));
+				if (this.readyState !== WebSocket.CLOSED) {
+					this.dispatchEvent(new Event("error"));
+				}
+			} finally {
+				this.inner.close();
+				if (this.readyState !== WebSocket.CLOSED) {
+					this.readyState = WebSocket.CLOSED;
+					this.dispatchEvent(new CloseEvent("close"));
+				}
 			}
 		})();
 	}
 
 	send(chunk: Uint8Array | ArrayBuffer | string) {
+		if (
+			this.readyState === WebSocket.CLOSING ||
+			this.readyState === WebSocket.CLOSED
+		) {
+			return;
+		}
 		let buf: Buffer;
 		if (typeof chunk == "string") {
 			if (chunk.toLowerCase() == "accept: motd") {
@@ -75,13 +101,13 @@ class WispWS extends EventTarget {
 				)
 			) {
 				this.dispatchEvent(new Event("error"));
-				this.dispatchEvent(new CloseEvent("close"));
+				this.close();
 				return;
 			}
 			localStorage["disclaimer_accepted"] = 1;
 		}
 
-		this.inner.eaglerIn.write(buf);
+		this.inner.eaglerIn.write(buf).catch(() => {});
 	}
 
 	close() {
@@ -92,10 +118,7 @@ class WispWS extends EventTarget {
 			return;
 		}
 		this.readyState = WebSocket.CLOSING;
-		try {
-			this.inner.eaglerIn.abort();
-		} catch (err) {}
-		this.readyState = WebSocket.CLOSED;
+		this.inner.close();
 	}
 }
 class SettingsWS extends EventTarget {
@@ -171,38 +194,87 @@ class EpoxyWS extends EventTarget {
 		this.start(uri, protocols);
 	}
 
+	private finishClose() {
+		if (this.readyState === WebSocket.CLOSED) return;
+		this.readyState = WebSocket.CLOSED;
+		const inner = this.inner;
+		this.inner = null;
+		this.queue.length = 0;
+		if (inner != null) {
+			try {
+				inner.free();
+			} catch {}
+		}
+		this.dispatchEvent(new CloseEvent("close"));
+	}
+
 	async start(uri: string, protocols?: string | string[]) {
 		const handlers = new EpoxyHandlers(
 			() => {
+				if (this.readyState !== WebSocket.CONNECTING) {
+					if (this.inner != null) {
+						this.inner.close(1000, "").catch(() => this.finishClose());
+					}
+					return;
+				}
 				this.readyState = WebSocket.OPEN;
 				this.dispatchEvent(new Event("open"));
 				if (this.inner != null) {
 					for (let item of this.queue) {
-						this.inner.send(item);
+						this.inner.send(item).catch(() => {});
 					}
 					this.queue.length = 0;
 				}
 			},
 			() => {
-				this.readyState = WebSocket.CLOSING;
-				this.dispatchEvent(new CloseEvent("close"));
-				this.readyState = WebSocket.CLOSED;
-				if (this.inner != null) {
-					this.inner.free();
-				}
+				this.finishClose();
 			},
 			(error: Error) => {
 				console.error(error);
-				this.dispatchEvent(new Event("error"));
+				if (this.readyState !== WebSocket.CLOSED) {
+					this.dispatchEvent(new Event("error"));
+				}
 			},
 			(data: Uint8Array) => {
-				this.dispatchEvent(new MessageEvent("message", { data: data.buffer }));
+				if (this.readyState === WebSocket.OPEN) {
+					this.dispatchEvent(
+						new MessageEvent("message", { data: data.buffer })
+					);
+				}
 			}
 		);
-		this.inner = await epoxyWs(handlers, uri, protocols);
+		try {
+			const ws = await epoxyWs(handlers, uri, protocols);
+			if (
+				this.readyState === WebSocket.CLOSING ||
+				this.readyState === WebSocket.CLOSED
+			) {
+				try {
+					await ws.close(1000, "");
+				} catch {}
+				try {
+					ws.free();
+				} catch {}
+				this.finishClose();
+				return;
+			}
+			this.inner = ws;
+		} catch (error) {
+			console.error(error);
+			if (this.readyState !== WebSocket.CLOSED) {
+				this.dispatchEvent(new Event("error"));
+			}
+			this.finishClose();
+		}
 	}
 
 	send(chunk: Uint8Array | ArrayBuffer | string) {
+		if (
+			this.readyState === WebSocket.CLOSING ||
+			this.readyState === WebSocket.CLOSED
+		) {
+			return;
+		}
 		chunk = chunk.slice(0);
 		if (chunk instanceof Uint8Array) {
 			chunk = chunk.buffer as ArrayBuffer;
@@ -210,19 +282,26 @@ class EpoxyWS extends EventTarget {
 		if (this.inner == null || this.readyState == WebSocket.CONNECTING) {
 			this.queue.push(chunk);
 		} else {
-			this.inner.send(chunk);
+			this.inner.send(chunk).catch(() => {});
 		}
 	}
 
 	close() {
 		if (
-			this.inner != null &&
-			this.readyState != WebSocket.CLOSED &&
-			this.readyState != WebSocket.CLOSING
+			this.readyState == WebSocket.CLOSED ||
+			this.readyState == WebSocket.CLOSING
 		) {
+			return;
+		}
+		this.readyState = WebSocket.CLOSING;
+		if (this.inner != null) {
 			try {
-				this.inner.close(0, "");
-			} catch (e) {}
+				this.inner.close(1000, "").catch(() => this.finishClose());
+			} catch (e) {
+				this.finishClose();
+			}
+		} else {
+			this.finishClose();
 		}
 	}
 }
@@ -231,6 +310,8 @@ class AutoWS extends EventTarget {
 	inner: WebSocket | WispWS | EpoxyWS | null;
 	url: string;
 	queue: Array<Uint8Array | ArrayBuffer | string>;
+	private closed: boolean = false;
+	private cleanupPending?: () => boolean;
 
 	constructor(uri: string, protocols?: string | string[]) {
 		super();
@@ -243,18 +324,34 @@ class AutoWS extends EventTarget {
 		const el = (event: Event) => {
 			switch (event.type.toLowerCase()) {
 				case "close":
-					this.dispatchEvent(new CloseEvent("close", event));
+					this.closed = true;
+					this.dispatchEvent(new CloseEvent("close", event as CloseEventInit));
 					break;
 				case "message":
-					this.dispatchEvent(new MessageEvent("message", event));
+					this.dispatchEvent(
+						new MessageEvent("message", event as MessageEventInit)
+					);
 					break;
 				default:
 					this.dispatchEvent(new Event(event.type, event));
 			}
 		};
 		let flag = false;
+		let ti: any = -1;
+		let called = false;
+		const clearTimer = () => {
+			if (ti != -1) {
+				clearTimeout(ti);
+				ti = -1;
+			}
+		};
 		const el3 = (event: Event) => {
 			called = true;
+			clearTimer();
+			if (this.closed) {
+				this.inner?.close();
+				return;
+			}
 			if (this.inner != null) {
 				this.inner.removeEventListener("close", el2);
 				this.inner.removeEventListener("error", el2);
@@ -268,17 +365,12 @@ class AutoWS extends EventTarget {
 			}
 			el(event);
 		};
-		let ti: any = -1;
-		let called = false;
 		const el2 = () => {
-			if (called) {
+			if (called || this.closed) {
 				return;
 			}
 			called = true;
-			if (ti != -1) {
-				clearTimeout(ti);
-				ti = -1;
-			}
+			clearTimer();
 			if (this.inner != null) {
 				if (flag) {
 					this.inner.removeEventListener("close", el);
@@ -314,7 +406,6 @@ class AutoWS extends EventTarget {
 				flag3 = true;
 				called = false;
 				flag = false;
-				flag2 = false;
 				const bt = (this.inner as WebSocket)?.binaryType || "arraybuffer";
 				this.inner?.close();
 				this.inner = null;
@@ -331,6 +422,7 @@ class AutoWS extends EventTarget {
 				}
 				return;
 			}
+			flag = true;
 			this.inner = new WispWS(this.url);
 			this.inner.addEventListener("close", el);
 			this.inner.addEventListener("error", el);
@@ -341,6 +433,16 @@ class AutoWS extends EventTarget {
 				this.inner.send(item);
 			}
 			this.queue.length = 0;
+		};
+		this.cleanupPending = () => {
+			clearTimer();
+			if (!flag && this.inner != null) {
+				this.inner.removeEventListener("close", el2);
+				this.inner.removeEventListener("error", el2);
+				this.inner.removeEventListener("open", el3);
+				this.inner.removeEventListener("message", el);
+			}
+			return !flag;
 		};
 		ti = setTimeout(el2, 2000);
 		try {
@@ -360,6 +462,7 @@ class AutoWS extends EventTarget {
 	}
 
 	send(chunk: Uint8Array | ArrayBuffer | string) {
+		if (this.closed) return;
 		if (this.inner == null || this.inner.readyState == WebSocket.CONNECTING) {
 			this.queue.push(chunk);
 		} else {
@@ -368,10 +471,17 @@ class AutoWS extends EventTarget {
 	}
 
 	close() {
+		if (this.closed) return;
+		this.closed = true;
+		this.queue.length = 0;
+		const wasPending = this.cleanupPending?.();
 		if (this.inner != null) {
 			try {
-				return this.inner.close();
+				this.inner.close();
 			} catch (e) {}
+		}
+		if (wasPending) {
+			this.dispatchEvent(new CloseEvent("close"));
 		}
 	}
 
@@ -383,6 +493,7 @@ class AutoWS extends EventTarget {
 	}
 
 	get readyState() {
+		if (this.closed) return WebSocket.CLOSED;
 		if (this.inner != null) {
 			return this.inner.readyState;
 		}

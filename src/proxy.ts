@@ -118,15 +118,20 @@ const colorMap: { [key: string]: string } = {
 	white: "f",
 };
 
-function chatToLegacyString(chat: ChatSchema) {
+function chatToLegacyString(chat: ChatSchema | string): string {
+	if (typeof chat === "string") return chat;
+	if (!chat || typeof chat !== "object") return "";
 	let special = "§";
 	let str = "";
-	if (chat.color) str += special + colorMap[chat.color];
+	if (chat.color && colorMap[chat.color]) str += special + colorMap[chat.color];
 	if (chat.bold) str += special + "l";
 	if (chat.italic) str += special + "o";
 	if (chat.underlined) str += special + "n";
+	if (chat.strikethrough) str += special + "m";
+	if (chat.obfuscated) str += special + "k";
 
-	str += chat.text;
+	if (chat.text != null) str += chat.text;
+	else if ((chat as any).translate != null) str += (chat as any).translate;
 	if (chat.extra) {
 		for (let i = 0; i < chat.extra.length; i++) {
 			str += chatToLegacyString(chat.extra[i]);
@@ -200,7 +205,8 @@ export class EaglerProxy {
 		epoxyOut: BytesWriter,
 		public serverAddress: string,
 		public serverPort: number,
-		public authStore: AuthStore
+		public authStore: AuthStore,
+		public onDisconnect?: () => void
 	) {
 		this.net = epoxyOut;
 		this.eagler = eaglerOut;
@@ -306,13 +312,13 @@ export class EaglerProxy {
 									);
 									resp.writeString(tag);
 									resp.extend(buf);
-									this.eagler.write(resp);
+									this.eagler.write(resp).catch(() => {});
 								});
 							}
 							break;
 						}
 					default:
-						this.net.write(packet);
+						await this.net.write(packet);
 						break;
 				}
 		}
@@ -392,16 +398,22 @@ export class EaglerProxy {
 						{
 							let reason = packet.readString();
 							console.error("Disconnect during login: " + reason);
-							let legacyreason = chatToLegacyString(JSON.parse(reason));
+							let legacyreason: string;
+							try {
+								legacyreason = chatToLegacyString(JSON.parse(reason));
+							} catch {
+								legacyreason = reason;
+							}
 							let eag = createEagKick(legacyreason);
-							this.eagler.write(eag);
+							await this.eagler.write(eag);
+							this.onDisconnect?.();
 						}
 						break;
 					case Clientbound.LoginSuccess:
 						this.offlineUuid = packet.readString();
 						this.state = State.Play;
 						let eag = new Packet(Clientbound.EAG_FinishLogin);
-						this.eagler.write(eag);
+						await this.eagler.write(eag);
 						break;
 					case Clientbound.SetCompression:
 						let threshold = packet.readVarInt()!;
@@ -416,7 +428,8 @@ export class EaglerProxy {
 								const reason =
 									"This server requires authentication, but you are not logged in!\n Connect to Wispcraft Settings to log in with Microsoft";
 								let eag = createEagKick(reason);
-								this.eagler.write(eag);
+								await this.eagler.write(eag);
+								this.onDisconnect?.();
 								return;
 							}
 
@@ -440,19 +453,31 @@ export class EaglerProxy {
 								modulus,
 								exponent
 							);
-							await joinServer(
-								this.authStore.yggToken,
-								digest,
-								this.authStore.user.id
-							);
+							try {
+								await joinServer(
+									this.authStore.yggToken,
+									digest,
+									this.authStore.user.id
+								);
+							} catch (err) {
+								console.error(
+									"Failed to authenticate with Mojang session server:",
+									err
+								);
+								const eag = createEagKick(
+									"Failed to authenticate with Microsoft/Mojang session server. Please try signing in again in Wispcraft Settings."
+								);
+								await this.eagler.write(eag);
+								this.onDisconnect?.();
+								return;
+							}
 
 							let response = new Packet(Serverbound.EncryptionResponse);
 							response.writeVariableData(new Buffer(encrypedSecret));
 							response.writeVariableData(new Buffer(encryptedChallenge));
-							this.net.write(response).then(() => {
-								this.encryptor.seed(sharedSecret);
-								this.decryptor.seed(sharedSecret);
-							});
+							await this.net.write(response);
+							this.encryptor.seed(sharedSecret);
+							this.decryptor.seed(sharedSecret);
 						}
 						break;
 					default:
@@ -482,7 +507,7 @@ export class EaglerProxy {
 						}
 					default:
 						// send rest of packet to eagler
-						this.eagler.write(packet);
+						await this.eagler.write(packet);
 				}
 		}
 	}

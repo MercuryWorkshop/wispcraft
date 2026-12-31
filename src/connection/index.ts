@@ -16,6 +16,15 @@ import type { AuthStore } from "..";
 function link<T>(): [ReadableStream<T>, WritableStream<T>] {
 	let readController: ReadableStreamDefaultController<T>;
 	let writeController: WritableStreamDefaultController;
+	let closed = false;
+
+	const closeRead = () => {
+		if (closed) return;
+		closed = true;
+		try {
+			readController.close();
+		} catch {}
+	};
 
 	return [
 		new ReadableStream({
@@ -23,7 +32,11 @@ function link<T>(): [ReadableStream<T>, WritableStream<T>] {
 				readController = controller;
 			},
 			cancel() {
-				writeController.error("other side closed");
+				if (closed) return;
+				closed = true;
+				try {
+					writeController.error("other side closed");
+				} catch {}
 			},
 		}),
 		new WritableStream({
@@ -31,10 +44,14 @@ function link<T>(): [ReadableStream<T>, WritableStream<T>] {
 				writeController = controller;
 			},
 			write(obj) {
+				if (closed) return;
 				readController.enqueue(obj);
 			},
 			close() {
-				readController.close();
+				closeRead();
+			},
+			abort() {
+				closeRead();
 			},
 		}),
 	];
@@ -54,6 +71,9 @@ export class Connection {
 
 	impl?: EaglerProxy;
 	rawEpoxy?: BytesWriter;
+	private epoxyReader?: BytesReader;
+	private eaglerReader?: BytesReader;
+	private closed: boolean = false;
 
 	constructor(
 		uri: string,
@@ -91,9 +111,15 @@ export class Connection {
 				connectUrl = new URL(`java://${hostname}:${port}`);
 			}
 		} catch {}
+		if (this.closed) return;
 		const conn = await connect_tcp(
 			connectUrl ? connectUrl.host : this.url.host
 		);
+		if (this.closed) {
+			conn.write.abort().catch(() => {});
+			conn.read.cancel().catch(() => {});
+			return;
+		}
 		connectcallback();
 		const writer = bufferWriter(conn.write.getWriter());
 		this.rawEpoxy = writer.getWriter();
@@ -109,8 +135,10 @@ export class Connection {
 			}).getWriter(),
 			this.url.hostname,
 			this.url.port ? parseInt(this.url.port) : 25565,
-			this.authStore
+			this.authStore,
+			() => this.close()
 		);
+		this.impl = impl;
 
 		// epoxy -> process -> (hopefully) eagler task
 		(async () => {
@@ -125,16 +153,23 @@ export class Connection {
 				100,
 				() => backlog++
 			).getReader();
+			this.epoxyReader = reader;
 
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done || !value) return;
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done || !value) break;
 
-				await impl.epoxyRead(value);
-				backlog--;
+					await impl.epoxyRead(value);
+					backlog--;
+				}
+			} catch (err) {
+				if (!this.closed) {
+					console.error("Epoxy read error:", err);
+				}
+			} finally {
+				this.close();
 			}
-
-			// TODO cleanup
 		})();
 
 		// eagler -> process -> (hopefully) epoxy task
@@ -145,18 +180,47 @@ export class Connection {
 				100,
 				() => backlog++
 			).getReader();
+			this.eaglerReader = reader;
 
-			while (true) {
-				const start = performance.now();
-				const { done, value } = await reader.read();
-				if (done || !value) return;
-				await impl.eaglerRead(value);
-				backlog--;
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done || !value) break;
+					await impl.eaglerRead(value);
+					backlog--;
+				}
+			} catch (err) {
+				if (!this.closed) {
+					console.error("Eagler read error:", err);
+				}
+			} finally {
+				this.close();
 			}
-
-			// TODO cleanup
 		})();
-		this.impl = impl;
+	}
+
+	close() {
+		if (this.closed) return;
+		this.closed = true;
+
+		this.processOut.close().catch(() => {});
+		this.eaglerIn.abort().catch(() => {});
+
+		if (this.eaglerReader) {
+			this.eaglerReader.cancel().catch(() => {});
+		} else {
+			this.processIn.cancel().catch(() => {});
+		}
+
+		if (this.epoxyReader) {
+			this.epoxyReader.cancel().catch(() => {});
+		}
+
+		if (this.impl) {
+			this.impl.net.abort().catch(() => {});
+		} else if (this.rawEpoxy) {
+			this.rawEpoxy.abort().catch(() => {});
+		}
 	}
 
 	ping() {

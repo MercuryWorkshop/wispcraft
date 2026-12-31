@@ -9,10 +9,13 @@ export function writeTransform<I, O>(
 ): WritableStream<O> {
 	return new WritableStream({
 		async write(val, _) {
-			writer.write(await transformer(val));
+			await writer.write(await transformer(val));
 		},
 		close() {
-			writer.close();
+			return writer.close();
+		},
+		abort(reason) {
+			return writer.abort(reason);
 		},
 	});
 }
@@ -160,16 +163,29 @@ export function eagerlyPoll<T>(
 	buffer: number,
 	cb: () => void
 ): ReadableStream<T> {
+	let cancelled = false;
 	return new ReadableStream(
 		{
 			async start(controller) {
-				while (true) {
-					const { done, value } = await reader.read();
-					if (done || !value) break;
-					controller.enqueue(value);
-					cb();
+				try {
+					while (!cancelled) {
+						const { done, value } = await reader.read();
+						if (done || !value || cancelled) break;
+						controller.enqueue(value);
+						cb();
+					}
+					if (!cancelled) {
+						controller.close();
+					}
+				} catch (err) {
+					if (!cancelled) {
+						controller.error(err);
+					}
 				}
-				controller.close();
+			},
+			cancel(reason) {
+				cancelled = true;
+				return reader.cancel(reason).catch(() => {});
 			},
 		},
 		new CountQueuingStrategy({ highWaterMark: buffer })
