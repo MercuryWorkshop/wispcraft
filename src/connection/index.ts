@@ -176,7 +176,7 @@ export class Connection {
 			this.processOut,
 			writeTransform(this.rawEpoxy, async (p: Buffer) => {
 				const pk = await impl.compressor.transform(p);
-				let b = Buffer.new();
+				const b = Buffer.withCapacity(5 + pk.length);
 				b.writeVarInt(pk.length);
 				b.extend(pk);
 				return impl.encryptor.transform(b);

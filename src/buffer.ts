@@ -1,111 +1,165 @@
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 
 export class Buffer {
-	inner: Uint8Array;
+	private _buf: Uint8Array;
+	private _readOffset: number;
+	private _writeOffset: number;
 
 	static new(): Buffer {
-		return new Buffer(new Uint8Array());
+		return new Buffer(new Uint8Array(0));
+	}
+
+	static withCapacity(capacity: number): Buffer {
+		const b = new Buffer(new Uint8Array(capacity));
+		b._writeOffset = 0;
+		return b;
 	}
 
 	constructor(inner: Uint8Array | number[], copy?: boolean) {
 		if (inner instanceof Uint8Array) {
-			if (copy) {
-				this.inner = inner.slice();
-			} else {
-				this.inner = inner;
-			}
+			this._buf = copy ? inner.slice() : inner;
 		} else {
-			this.inner = Uint8Array.from(inner);
+			this._buf = Uint8Array.from(inner);
 		}
+		this._readOffset = 0;
+		this._writeOffset = this._buf.length;
+	}
+
+	get inner(): Uint8Array {
+		return this._buf.subarray(this._readOffset, this._writeOffset);
+	}
+
+	private ensureCapacity(extra: number) {
+		if (this._writeOffset + extra <= this._buf.length) {
+			return;
+		}
+		const liveLen = this._writeOffset - this._readOffset;
+		const newCap = Math.max(64, this._buf.length * 2, liveLen + extra);
+		const arr = new Uint8Array(newCap);
+		if (liveLen > 0) {
+			arr.set(this._buf.subarray(this._readOffset, this._writeOffset), 0);
+		}
+		this._buf = arr;
+		this._readOffset = 0;
+		this._writeOffset = liveLen;
 	}
 
 	copy(): Buffer {
-		return new Buffer(this.inner.slice());
+		return new Buffer(this._buf.slice(this._readOffset, this._writeOffset));
 	}
 
-	// precious allocations...
 	take(cnt: number): Buffer {
-		if (this.length < cnt) throw new Error("data too small");
+		if (cnt < 0 || this.length < cnt) throw new Error("data too small");
 
-		const ret = this.inner.subarray(0, cnt);
-		this.inner = this.inner.subarray(cnt);
+		const ret = this._buf.subarray(this._readOffset, this._readOffset + cnt);
+		this._readOffset += cnt;
 		return new Buffer(ret);
 	}
 
 	resize(newlen: number) {
-		const arr = new Uint8Array(new ArrayBuffer(newlen));
-		arr.set(this.inner);
-		this.inner = arr;
+		const liveLen = this.length;
+		const arr = new Uint8Array(newlen);
+		if (liveLen > 0) {
+			arr.set(
+				this._buf.subarray(
+					this._readOffset,
+					this._readOffset + Math.min(liveLen, newlen)
+				)
+			);
+		}
+		this._buf = arr;
+		this._readOffset = 0;
+		this._writeOffset = newlen;
 	}
 
 	extend(buf: Buffer) {
-		const loc = this.inner.length;
-		this.resize(this.inner.length + buf.inner.length);
-		this.inner.set(buf.inner, loc);
+		this.extendBytes(buf.inner);
+	}
+
+	extendBytes(bytes: Uint8Array) {
+		if (bytes.length === 0) return;
+		this.ensureCapacity(bytes.length);
+		this._buf.set(bytes, this._writeOffset);
+		this._writeOffset += bytes.length;
 	}
 
 	get(idx: number): number {
-		return this.inner[idx];
+		return this._buf[this._readOffset + idx];
 	}
 
 	toArray(): number[] {
 		return Array.from(this.inner);
 	}
+
 	toStr(): string {
 		return decoder.decode(this.inner);
 	}
 
 	get length(): number {
-		return this.inner.length;
+		return this._writeOffset - this._readOffset;
 	}
 
 	readString(): string {
 		const len = this.readVarInt();
-		const ret = new TextDecoder().decode(this.take(len).inner);
-		return ret;
+		return decoder.decode(this.take(len).inner);
 	}
 
 	writeString(str: string) {
-		const data = new TextEncoder().encode(str);
+		const data = encoder.encode(str);
 		this.writeVarInt(data.length);
-		this.extend(new Buffer(data));
+		this.extendBytes(data);
 	}
 
 	readUByte(): number {
-		const ret = this.get(0);
-		this.take(1);
-		return ret;
+		if (this.length < 1) throw new Error("data too small");
+		return this._buf[this._readOffset++];
 	}
 
 	writeUByte(num: number) {
-		this.extend(new Buffer([num & 0xff]));
+		this.ensureCapacity(1);
+		this._buf[this._writeOffset++] = num & 0xff;
 	}
 
 	readUShort(): number {
-		const ret = (this.get(0) << 8) | this.get(1);
-		this.take(2);
+		if (this.length < 2) throw new Error("data too small");
+		const ret =
+			(this._buf[this._readOffset] << 8) | this._buf[this._readOffset + 1];
+		this._readOffset += 2;
 		return ret;
 	}
 
 	writeUShort(num: number) {
-		this.extend(new Buffer([num >> 8, num & 0xff]));
+		this.ensureCapacity(2);
+		this._buf[this._writeOffset++] = (num >> 8) & 0xff;
+		this._buf[this._writeOffset++] = num & 0xff;
 	}
 
 	readLong(): bigint {
-		const bytes = this.take(8).inner;
-		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+		if (this.length < 8) throw new Error("data too small");
+		const view = new DataView(
+			this._buf.buffer,
+			this._buf.byteOffset + this._readOffset,
+			8
+		);
+		this._readOffset += 8;
 		return view.getBigInt64(0, false);
 	}
 
 	writeLong(num: number | bigint) {
-		const bytes = new Uint8Array(8);
-		const view = new DataView(bytes.buffer);
+		this.ensureCapacity(8);
+		const view = new DataView(
+			this._buf.buffer,
+			this._buf.byteOffset + this._writeOffset,
+			8
+		);
 		view.setBigInt64(0, BigInt(num), false);
-		this.extend(new Buffer(bytes));
+		this._writeOffset += 8;
 	}
 
-	// you can probably make this better
 	readVarInt(take: boolean = true): number {
+		const base = this._readOffset;
+		const len = this._writeOffset - base;
 		let index = 0;
 		let result = 0;
 		let shift = 0;
@@ -115,15 +169,15 @@ export class Buffer {
 			if (shift >= 35) {
 				throw new Error("VarInt is too big");
 			}
-			if (index >= this.inner.length) {
+			if (index >= len) {
 				throw new Error("data too small");
 			}
-			byte = this.get(index++);
+			byte = this._buf[base + index++];
 			result |= (byte & 127) << shift;
 			shift += 7;
 		} while (byte >= 128);
 
-		if (take) this.take(index);
+		if (take) this._readOffset += index;
 		return result;
 	}
 
@@ -135,21 +189,23 @@ export class Buffer {
 
 	writeVarInt(num: number) {
 		let v = num >>> 0;
-		const buffer: number[] = [];
+		this.ensureCapacity(5);
 		while (v > 127) {
-			buffer.push((v & 127) | 128);
+			this._buf[this._writeOffset++] = (v & 127) | 128;
 			v >>>= 7;
 		}
-		buffer.push(v);
-		this.extend(new Buffer(buffer));
+		this._buf[this._writeOffset++] = v;
 	}
 
 	writeVariableData(data: Buffer) {
 		this.writeVarInt(data.length);
-		this.extend(data);
+		this.extendBytes(data.inner);
 	}
 
-	writeBytes(data: number[]) {
-		this.extend(new Buffer(data));
+	writeBytes(data: number[] | Uint8Array) {
+		if (data.length === 0) return;
+		this.ensureCapacity(data.length);
+		this._buf.set(data, this._writeOffset);
+		this._writeOffset += data.length;
 	}
 }

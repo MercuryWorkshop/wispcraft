@@ -20,56 +20,65 @@ export function writeTransform<I, O>(
 	});
 }
 
-async function compress(buf: Buffer): Promise<Buffer> {
-	const compressor = new CompressionStream("deflate");
-
-	const writer = compressor.writable.getWriter();
+async function runZlibTransform(
+	stream: CompressionStream | DecompressionStream,
+	input: Uint8Array
+): Promise<Buffer> {
+	const writer = stream.writable.getWriter();
 	const writeDone = writer
-		.write(buf.inner as BufferSource)
+		.write(input as BufferSource)
 		.then(() => writer.close())
 		.catch(() => {});
 
-	const data = Buffer.new();
+	const reader = stream.readable.getReader();
+	let firstChunk: Uint8Array | null = null;
+	let chunks: Uint8Array[] | null = null;
+	let totalLen = 0;
 
-	const reader = compressor.readable.getReader();
 	try {
 		while (true) {
 			const { done, value } = await reader.read();
 			if (done || !value) break;
+			if (value.length === 0) continue;
 
-			data.extend(new Buffer(value));
+			if (firstChunk === null) {
+				firstChunk = value;
+			} else if (chunks === null) {
+				chunks = [firstChunk, value];
+			} else {
+				chunks.push(value);
+			}
+			totalLen += value.length;
 		}
+	} catch (err) {
+		await writer.abort(err).catch(() => {});
+		throw err;
 	} finally {
+		reader.releaseLock();
 		await writeDone;
 	}
 
-	return data;
+	if (firstChunk === null) {
+		return Buffer.new();
+	}
+	if (chunks === null) {
+		return new Buffer(firstChunk);
+	}
+	const out = new Uint8Array(totalLen);
+	let offset = 0;
+	for (let i = 0; i < chunks.length; i++) {
+		out.set(chunks[i], offset);
+		offset += chunks[i].length;
+	}
+	return new Buffer(out);
+}
+
+async function compress(buf: Buffer): Promise<Buffer> {
+	return runZlibTransform(new CompressionStream("deflate"), buf.inner);
 }
 
 async function decompress(buf: Buffer): Promise<Buffer> {
-	const compressor = new DecompressionStream("deflate");
-
-	const writer = compressor.writable.getWriter();
-	const writeDone = writer
-		.write(buf.inner as BufferSource)
-		.then(() => writer.close())
-		.catch(() => {});
-
-	const data = Buffer.new();
-
-	const reader = compressor.readable.getReader();
-	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done || !value) break;
-
-			data.extend(new Buffer(value));
-		}
-	} finally {
-		await writeDone;
-	}
-
-	return data;
+	return runZlibTransform(new DecompressionStream("deflate"), buf.inner);
 }
 
 export function bufferTransformer(): TransformStream<Uint8Array, Buffer> {
@@ -86,37 +95,134 @@ export function bufferWriter(
 	return writeTransform(write, (x) => x.inner);
 }
 
+function readVarIntSlice(
+	bytes: Uint8Array,
+	start: number,
+	end: number
+): [number, number] | null {
+	let index = 0;
+	let result = 0;
+	let shift = 0;
+	const len = end - start;
+	let byte: number;
+
+	do {
+		if (shift >= 35) {
+			throw new Error("VarInt is too big");
+		}
+		if (index >= len) {
+			return null;
+		}
+		byte = bytes[start + index++];
+		result |= (byte & 127) << shift;
+		shift += 7;
+	} while (byte >= 128);
+
+	return [result, index];
+}
+
+const MAX_RETAINED_FRAMER_CAPACITY = 65536;
+
 export function lengthTransformer(): TransformStream<Buffer> {
-	let currentPacket = Buffer.new();
+	let buf = new Uint8Array(0);
+	let readOffset = 0;
+	let writeOffset = 0;
 	let currentSize = -1;
+
+	const appendToAccumulator = (src: Uint8Array, start: number, end: number) => {
+		const addLen = end - start;
+		if (addLen <= 0) return;
+		const liveLen = writeOffset - readOffset;
+		if (writeOffset + addLen > buf.length) {
+			if (readOffset > 0 && liveLen + addLen <= buf.length) {
+				buf.copyWithin(0, readOffset, writeOffset);
+				readOffset = 0;
+				writeOffset = liveLen;
+			} else {
+				const newCap = Math.max(256, buf.length * 2, liveLen + addLen);
+				const next = new Uint8Array(newCap);
+				if (liveLen > 0) {
+					next.set(buf.subarray(readOffset, writeOffset), 0);
+				}
+				buf = next;
+				readOffset = 0;
+				writeOffset = liveLen;
+			}
+		}
+		buf.set(src.subarray(start, end), writeOffset);
+		writeOffset += addLen;
+	};
+
 	return new TransformStream({
 		transform(chunk, controller) {
-			currentPacket.extend(chunk);
+			const incoming = chunk.inner;
+			if (incoming.length === 0) return;
+
+			if (readOffset === writeOffset) {
+				let pos = 0;
+				const end = incoming.length;
+				while (pos < end) {
+					if (currentSize === -1) {
+						const res = readVarIntSlice(incoming, pos, end);
+						if (!res) {
+							appendToAccumulator(incoming, pos, end);
+							return;
+						}
+						const [size, consumed] = res;
+						if (size < 0) {
+							throw new Error(`Invalid packet length: ${size}`);
+						}
+						pos += consumed;
+						currentSize = size;
+					}
+
+					if (end - pos < currentSize) {
+						appendToAccumulator(incoming, pos, end);
+						return;
+					}
+
+					const pktBytes =
+						pos === 0 && currentSize === end
+							? incoming
+							: incoming.length <= MAX_RETAINED_FRAMER_CAPACITY
+								? incoming.subarray(pos, pos + currentSize)
+								: incoming.slice(pos, pos + currentSize);
+					pos += currentSize;
+					currentSize = -1;
+					controller.enqueue(new Buffer(pktBytes));
+				}
+				return;
+			}
+
+			appendToAccumulator(incoming, 0, incoming.length);
 			while (true) {
 				if (currentSize === -1) {
-					let size: number;
-					try {
-						size = currentPacket.readVarInt();
-					} catch (err) {
-						if (err instanceof Error && err.message === "data too small") {
-							break;
-						}
-						throw err;
-					}
+					const res = readVarIntSlice(buf, readOffset, writeOffset);
+					if (!res) break;
+					const [size, consumed] = res;
 					if (size < 0) {
 						throw new Error(`Invalid packet length: ${size}`);
 					}
+					readOffset += consumed;
 					currentSize = size;
 				}
 
-				if (currentPacket.length < currentSize) {
-					// too small, don't do anything
+				if (writeOffset - readOffset < currentSize) {
 					break;
 				}
 
-				const pkt = currentPacket.take(currentSize);
-				controller.enqueue(pkt);
+				const pktBytes = buf.slice(readOffset, readOffset + currentSize);
+				readOffset += currentSize;
 				currentSize = -1;
+				controller.enqueue(new Buffer(pktBytes));
+			}
+
+			if (readOffset === writeOffset) {
+				readOffset = 0;
+				writeOffset = 0;
+				if (buf.length > MAX_RETAINED_FRAMER_CAPACITY) {
+					buf = new Uint8Array(0);
+				}
 			}
 		},
 	});
@@ -149,51 +255,17 @@ export class Compressor {
 			return chunk;
 		}
 
-		const packet = Buffer.new();
-		// TODO: avoid the copies here
 		if (chunk.length < this.compressionThresh) {
+			const packet = Buffer.withCapacity(1 + chunk.length);
 			packet.writeVarInt(0);
 			packet.extend(chunk);
-		} else {
-			const compressed = await compress(chunk);
-			packet.writeVarInt(chunk.length);
-			packet.extend(compressed);
+			return packet;
 		}
 
+		const compressed = await compress(chunk);
+		const packet = Buffer.withCapacity(5 + compressed.length);
+		packet.writeVarInt(chunk.length);
+		packet.extend(compressed);
 		return packet;
 	}
-}
-
-export function eagerlyPoll<T>(
-	reader: ReadableStreamDefaultReader,
-	buffer: number,
-	cb: () => void
-): ReadableStream<T> {
-	let cancelled = false;
-	return new ReadableStream(
-		{
-			async start(controller) {
-				try {
-					while (!cancelled) {
-						const { done, value } = await reader.read();
-						if (done || !value || cancelled) break;
-						controller.enqueue(value);
-						cb();
-					}
-					if (!cancelled) {
-						controller.close();
-					}
-				} catch (err) {
-					if (!cancelled) {
-						controller.error(err);
-					}
-				}
-			},
-			cancel(reason) {
-				cancelled = true;
-				return reader.cancel(reason).catch(() => {});
-			},
-		},
-		new CountQueuingStrategy({ highWaterMark: buffer })
-	);
 }

@@ -12,6 +12,8 @@ import { epoxyWs } from "./epoxy";
 // @ts-ignore
 import workshop from "../img/workshop64.png";
 
+const encoder = new TextEncoder();
+
 class WispWS extends EventTarget {
 	inner: Connection;
 	url: string;
@@ -160,18 +162,27 @@ class SettingsWS extends EventTarget {
 				.then((response) => response.blob())
 				.then((blob) => createImageBitmap(blob))
 				.then((image) => {
-					let canvas = new OffscreenCanvas(image.width, image.height);
-					let ctx = canvas.getContext("2d")!;
-					ctx.drawImage(image, 0, 0);
-					let pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-					this.dispatchEvent(
-						new MessageEvent("message", { data: new Uint8Array(pixels) })
-					);
+					try {
+						let canvas = new OffscreenCanvas(image.width, image.height);
+						let ctx = canvas.getContext("2d")!;
+						ctx.drawImage(image, 0, 0);
+						let pixels = ctx.getImageData(
+							0,
+							0,
+							canvas.width,
+							canvas.height
+						).data;
+						this.dispatchEvent(
+							new MessageEvent("message", { data: new Uint8Array(pixels) })
+						);
+					} finally {
+						image.close();
+					}
 				});
 		} else {
 			showUI();
 			let str = "Settings UI launched.";
-			let enc = new TextEncoder().encode(str);
+			let enc = encoder.encode(str);
 			let eag = Uint8Array.from([
 				0xff,
 				0x08,

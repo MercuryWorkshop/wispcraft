@@ -148,12 +148,14 @@ function chatToLegacyString(chat: ChatSchema | string): string {
 	return str;
 }
 
+const encoder = new TextEncoder();
+
 function createEagKick(reason: string): Buffer {
-	let eag = Buffer.new();
-	let str = new TextEncoder().encode(reason);
+	const str = encoder.encode(reason);
+	const eag = Buffer.withCapacity(4 + str.length);
 	eag.writeBytes([Clientbound.EAG_Disconnect, 0x08]);
 	eag.writeUShort(str.length);
-	eag.extend(new Buffer(str));
+	eag.extendBytes(str);
 	return eag;
 }
 
@@ -240,16 +242,16 @@ export class EaglerProxy {
 						this.protocol = packet.readUShort();
 						const fakever = new Packet(Clientbound.EAG_ServerVersion);
 						{
-							const brand = new TextEncoder().encode("Wispcraft");
+							const brand = encoder.encode("Wispcraft");
 							fakever.writeBytes([
 								0,
 								3,
 								...createProtocolArray(this.protocol),
 								brand.length,
 							]);
-							fakever.extend(new Buffer(brand));
+							fakever.extendBytes(brand);
 							fakever.writeBytes([brand.length]);
-							fakever.extend(new Buffer(brand));
+							fakever.extendBytes(brand);
 							fakever.writeBytes([0, 0, 0]);
 						}
 						this.eagler.write(fakever);
@@ -304,16 +306,16 @@ export class EaglerProxy {
 						"PluginMessage"
 					)
 				) {
-					const copy = packet.copy();
-					copy.readVarInt();
-					const tag = copy.readString();
+					const view = new Buffer(packet.inner);
+					view.readVarInt();
+					const tag = view.readString();
 					if (tag.startsWith("EAG|")) {
 						if (
 							tag.startsWith("EAG|Skins-") ||
 							tag.startsWith("EAG|Capes-")
 						) {
 							const isCape = tag.startsWith("EAG|Capes-");
-							const data = copy.take(copy.length);
+							const data = view.take(view.length);
 							handleSkinCape(isCape, data)
 								.then((buf) => {
 									if (buf.length == 0) {
@@ -394,16 +396,20 @@ export class EaglerProxy {
 							let image = await createImageBitmap(
 								await (await fetch(body.favicon)).blob()
 							);
-							let canvas = new OffscreenCanvas(image.width, image.height);
-							let ctx = canvas.getContext("2d")!;
-							ctx.drawImage(image, 0, 0);
-							let pixels = ctx.getImageData(
-								0,
-								0,
-								canvas.width,
-								canvas.height
-							).data;
-							this.eagler.write(new Buffer(new Uint8Array(pixels)));
+							try {
+								let canvas = new OffscreenCanvas(image.width, image.height);
+								let ctx = canvas.getContext("2d")!;
+								ctx.drawImage(image, 0, 0);
+								let pixels = ctx.getImageData(
+									0,
+									0,
+									canvas.width,
+									canvas.height
+								).data;
+								this.eagler.write(new Buffer(new Uint8Array(pixels)));
+							} finally {
+								image.close();
+							}
 						}
 						break;
 					case Clientbound.PongResponse:
@@ -462,7 +468,7 @@ export class EaglerProxy {
 							let sharedSecret = makeSharedSecret();
 							let digest = await mchash(
 								new Uint8Array([
-									...new TextEncoder().encode(serverid),
+									...encoder.encode(serverid),
 									...sharedSecret,
 									...publicKey.inner,
 								])
@@ -543,9 +549,9 @@ export class EaglerProxy {
 						"PluginMessage"
 					)
 				) {
-					const copy = packet.copy();
-					copy.readVarInt();
-					const tag = copy.readString();
+					const view = new Buffer(packet.inner);
+					view.readVarInt();
+					const tag = view.readString();
 					if (tag.startsWith("EAG|")) {
 						break;
 					}

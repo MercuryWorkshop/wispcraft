@@ -2,7 +2,10 @@ import { Buffer } from "./buffer";
 import { epoxyFetch } from "./connection/epoxy";
 import { bytesToUuid } from "./connection/crypto";
 
-const urlCache = {};
+const decoder = new TextDecoder();
+const MAX_CACHE_ENTRIES = 256;
+const urlCache = new Map<string, Tex>();
+const inFlight = new Map<string, Promise<Tex>>();
 
 let fetchMode = false;
 let fetchMode2 = false;
@@ -137,10 +140,14 @@ function makeImageData(width: number, height: number): ImageData {
 
 async function blobToImageData(blob: Blob): Promise<ImageData> {
 	const image = await createImageBitmap(blob);
-	const canvas = new OffscreenCanvas(image.width, image.height);
-	const ctx = canvas.getContext("2d")!;
-	ctx.drawImage(image, 0, 0);
-	return ctx.getImageData(0, 0, canvas.width, canvas.height);
+	try {
+		const canvas = new OffscreenCanvas(image.width, image.height);
+		const ctx = canvas.getContext("2d")!;
+		ctx.drawImage(image, 0, 0);
+		return ctx.getImageData(0, 0, canvas.width, canvas.height);
+	} finally {
+		image.close();
+	}
 }
 
 function copyRawPixels(
@@ -205,19 +212,8 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			imageOut.data[i] = jimpImage.data[i];
 		}
 
-		imageOut = await copyRawPixels(
-			jimpImage,
-			imageOut,
-			24,
-			48,
-			20,
-			52,
-			4,
-			16,
-			8,
-			20
-		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(jimpImage, imageOut, 24, 48, 20, 52, 4, 16, 8, 20);
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			28,
@@ -229,7 +225,7 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			12,
 			20
 		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			20,
@@ -241,31 +237,9 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			12,
 			32
 		);
-		imageOut = await copyRawPixels(
-			jimpImage,
-			imageOut,
-			24,
-			52,
-			20,
-			64,
-			4,
-			20,
-			8,
-			32
-		);
-		imageOut = await copyRawPixels(
-			jimpImage,
-			imageOut,
-			28,
-			52,
-			24,
-			64,
-			0,
-			20,
-			4,
-			32
-		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(jimpImage, imageOut, 24, 52, 20, 64, 4, 20, 8, 32);
+		imageOut = copyRawPixels(jimpImage, imageOut, 28, 52, 24, 64, 0, 20, 4, 32);
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			32,
@@ -277,7 +251,7 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			16,
 			32
 		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			40,
@@ -289,7 +263,7 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			48,
 			20
 		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			44,
@@ -301,7 +275,7 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			52,
 			20
 		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			36,
@@ -313,7 +287,7 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			52,
 			32
 		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			40,
@@ -325,7 +299,7 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			48,
 			32
 		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			44,
@@ -337,7 +311,7 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 			44,
 			32
 		);
-		imageOut = await copyRawPixels(
+		imageOut = copyRawPixels(
 			jimpImage,
 			imageOut,
 			48,
@@ -403,16 +377,48 @@ async function responseToCape(response: Response): Promise<Buffer> {
 	return new Buffer(await toEaglerCape(await response.blob()));
 }
 
-async function lookUpInCache(url: string): Promise<Tex> {
-	const value = urlCache[url];
-	if (!value) {
-		const v = await funnyFetch(url);
-		if (v.skin.length == 0) {
-			return v;
-		}
-		urlCache[url] = v;
+function cacheGet(url: string): Tex | undefined {
+	const value = urlCache.get(url);
+	if (value !== undefined) {
+		urlCache.delete(url);
+		urlCache.set(url, value);
 	}
-	return urlCache[url];
+	return value;
+}
+
+function cacheSet(url: string, value: Tex) {
+	if (urlCache.has(url)) {
+		urlCache.delete(url);
+	} else if (urlCache.size >= MAX_CACHE_ENTRIES) {
+		const oldestKey = urlCache.keys().next().value;
+		if (oldestKey !== undefined) {
+			urlCache.delete(oldestKey);
+		}
+	}
+	urlCache.set(url, value);
+}
+
+async function lookUpInCache(url: string): Promise<Tex> {
+	const cached = cacheGet(url);
+	if (cached) {
+		return cached;
+	}
+	const pending = inFlight.get(url);
+	if (pending) {
+		return pending;
+	}
+	const promise = funnyFetch(url)
+		.then((v) => {
+			if (v.skin.length > 0 || v.cape.length > 0) {
+				cacheSet(url, v);
+			}
+			return v;
+		})
+		.finally(() => {
+			inFlight.delete(url);
+		});
+	inFlight.set(url, promise);
+	return promise;
 }
 
 export async function handleSkinCape(
@@ -430,15 +436,15 @@ export async function handleSkinCape(
 			if (skinData.length == 0) {
 				return Buffer.new();
 			}
-			const res = Buffer.new();
-			res.writeBytes([0x05]);
+			const res = Buffer.withCapacity(18 + skinData.length);
+			res.writeUByte(0x05);
 			res.extend(part);
-			res.writeBytes([slim ? 1 : 0]);
+			res.writeUByte(slim ? 1 : 0);
 			res.extend(skinData);
 			return res;
 		} else if (id == 0x06) {
 			const part = packet.take(16);
-			const url = new TextDecoder().decode(
+			const url = decoder.decode(
 				packet.take(packet.take(2).readUShort()).inner
 			);
 			let parsedUrl: URL;
@@ -459,10 +465,10 @@ export async function handleSkinCape(
 			if (skinData.length == 0) {
 				return Buffer.new();
 			}
-			const res = Buffer.new();
-			res.writeBytes([0x05]);
+			const res = Buffer.withCapacity(18 + skinData.length);
+			res.writeUByte(0x05);
 			res.extend(part);
-			res.writeBytes([slim ? 1 : 0]);
+			res.writeUByte(slim ? 1 : 0);
 			res.extend(skinData);
 			return res;
 		}
@@ -473,8 +479,8 @@ export async function handleSkinCape(
 		if (capeData.length == 0) {
 			return Buffer.new();
 		}
-		const res = Buffer.new();
-		res.writeBytes([0x05]);
+		const res = Buffer.withCapacity(17 + capeData.length);
+		res.writeUByte(0x05);
 		res.extend(part);
 		res.extend(capeData);
 		return res;
