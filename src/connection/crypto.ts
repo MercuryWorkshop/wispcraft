@@ -463,8 +463,51 @@ export function makeSharedSecret(): Uint8Array {
 	return array;
 }
 
+function parseSpkiRsaKey(bytes: Uint8Array): [bigint, bigint] {
+	let offset = 0;
+	const readTagAndLen = (expectedTag: number): number => {
+		if (bytes[offset++] !== expectedTag) {
+			throw new Error(
+				`Invalid ASN.1 tag, expected 0x${expectedTag.toString(16)}`
+			);
+		}
+		let len = bytes[offset++];
+		if (len & 0x80) {
+			const numBytes = len & 0x7f;
+			len = 0;
+			for (let i = 0; i < numBytes; i++) {
+				len = (len << 8) | bytes[offset++];
+			}
+		}
+		return len;
+	};
+	const readBigInt = (): bigint => {
+		const len = readTagAndLen(0x02);
+		let val = 0n;
+		for (let i = 0; i < len; i++) {
+			val = (val << 8n) | BigInt(bytes[offset++]);
+		}
+		return val;
+	};
+
+	readTagAndLen(0x30); // SubjectPublicKeyInfo SEQUENCE
+	const algLen = readTagAndLen(0x30); // AlgorithmIdentifier SEQUENCE
+	offset += algLen;
+	readTagAndLen(0x03); // subjectPublicKey BIT STRING
+	if (bytes[offset++] !== 0x00) {
+		throw new Error("Invalid BIT STRING unused bits");
+	}
+	readTagAndLen(0x30); // RSAPublicKey SEQUENCE
+	const n = readBigInt();
+	const e = readBigInt();
+	return [n, e];
+}
+
 // returns `n` and `e` as bigints given a public key
 export async function loadKey(keyBytes: Uint8Array): Promise<[bigint, bigint]> {
+	if (typeof crypto === "undefined" || !crypto.subtle) {
+		return parseSpkiRsaKey(keyBytes);
+	}
 	let key = await crypto.subtle.importKey(
 		"spki",
 		new Uint8Array(keyBytes).buffer,
@@ -545,16 +588,94 @@ export function encryptRSA(data: Uint8Array, n: bigint, e: bigint): Uint8Array {
 	);
 }
 
+function sha1(data: Uint8Array): Uint8Array {
+	const bitLen = data.length * 8;
+	const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
+	const buf = new Uint8Array(paddedLen);
+	buf.set(data);
+	buf[data.length] = 0x80;
+	const view = new DataView(buf.buffer);
+	view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+	view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+	let h0 = 0x67452301;
+	let h1 = 0xefcdab89;
+	let h2 = 0x98badcfe;
+	let h3 = 0x10325476;
+	let h4 = 0xc3d2e1f0;
+	const w = new Int32Array(80);
+	const rotl = (x: number, n: number) => (x << n) | (x >>> (32 - n));
+
+	for (let offset = 0; offset < paddedLen; offset += 64) {
+		for (let i = 0; i < 16; i++) {
+			w[i] = view.getInt32(offset + i * 4, false);
+		}
+		for (let i = 16; i < 80; i++) {
+			w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+		}
+
+		let a = h0,
+			b = h1,
+			c = h2,
+			d = h3,
+			e = h4;
+
+		for (let i = 0; i < 80; i++) {
+			let f: number;
+			let k: number;
+			if (i < 20) {
+				f = (b & c) | (~b & d);
+				k = 0x5a827999;
+			} else if (i < 40) {
+				f = b ^ c ^ d;
+				k = 0x6ed9eba1;
+			} else if (i < 60) {
+				f = (b & c) | (b & d) | (c & d);
+				k = 0x8f1bbcdc;
+			} else {
+				f = b ^ c ^ d;
+				k = 0xca62c1d6;
+			}
+			const temp = (rotl(a, 5) + f + e + k + w[i]) | 0;
+			e = d;
+			d = c;
+			c = rotl(b, 30);
+			b = a;
+			a = temp;
+		}
+
+		h0 = (h0 + a) | 0;
+		h1 = (h1 + b) | 0;
+		h2 = (h2 + c) | 0;
+		h3 = (h3 + d) | 0;
+		h4 = (h4 + e) | 0;
+	}
+
+	const out = new Uint8Array(20);
+	const outView = new DataView(out.buffer);
+	outView.setUint32(0, h0 >>> 0, false);
+	outView.setUint32(4, h1 >>> 0, false);
+	outView.setUint32(8, h2 >>> 0, false);
+	outView.setUint32(12, h3 >>> 0, false);
+	outView.setUint32(16, h4 >>> 0, false);
+	return out;
+}
+
 export async function mchash(input: Uint8Array) {
-	let buf = new Uint8Array(
-		await crypto.subtle.digest("sha-1", input as BufferSource)
-	);
+	let buf =
+		typeof crypto !== "undefined" && crypto.subtle
+			? new Uint8Array(
+					await crypto.subtle.digest("sha-1", input as BufferSource)
+				)
+			: sha1(input);
 	let out = "";
 
 	if ((buf[0] & 0x80) == 128) {
-		for (let i = 0; i < buf.length; i++) {
-			buf[i] ^= 0xff;
-			if (i + 1 == buf.length) buf[i] += 1; // two's compliment or whatever
+		let carry = 1;
+		for (let i = buf.length - 1; i >= 0; i--) {
+			const val = (buf[i] ^ 0xff) + carry;
+			buf[i] = val & 0xff;
+			carry = val >> 8;
 		}
 		out += "-";
 	}
@@ -564,5 +685,5 @@ export async function mchash(input: Uint8Array) {
 		if (c.length == 1) c = "0" + c;
 		out += c;
 	}
-	return out;
+	return out.replace(/^(-?)0+(?=[0-9a-f])/, "$1");
 }
