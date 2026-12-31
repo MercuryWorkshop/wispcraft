@@ -7,7 +7,6 @@ import {
 	bufferWriter,
 	BytesReader,
 	BytesWriter,
-	eagerlyPoll,
 	lengthTransformer,
 	writeTransform,
 } from "./framer";
@@ -68,6 +67,7 @@ export class Connection {
 	processOut: BytesWriter;
 
 	url: URL;
+	private hasExplicitPort: boolean;
 
 	impl?: EaglerProxy;
 	rawEpoxy?: BytesWriter;
@@ -88,29 +88,77 @@ export class Connection {
 		this.processOut = processOut.getWriter();
 
 		this.url = new URL(uri.slice(uri.toLowerCase().indexOf("://") + 3));
-		if (!this.url.port) this.url.port = "25565";
+		this.hasExplicitPort = this.url.port !== "";
+		if (!this.hasExplicitPort) this.url.port = "25565";
 		if (this.url.protocol != "java:") throw new Error("invalid protocol");
 	}
 
 	async forward(connectcallback: () => void) {
 		let connectUrl: URL | undefined;
-		try {
-			const dns = await epoxyFetch(
-				`https://cloudflare-dns.com/dns-query?name=_minecraft._tcp.${this.url.hostname}&type=SRV`,
-				{
-					headers: {
-						Accept: "application/dns-json",
-					},
+		if (!this.hasExplicitPort) {
+			try {
+				const dns = await epoxyFetch(
+					`https://cloudflare-dns.com/dns-query?name=_minecraft._tcp.${this.url.hostname}&type=SRV`,
+					{
+						headers: {
+							Accept: "application/dns-json",
+						},
+					}
+				);
+				if (dns.ok) {
+					const dnsResponse = await dns.json();
+					if (Array.isArray(dnsResponse.Answer)) {
+						const records = dnsResponse.Answer.filter(
+							(ans: any) =>
+								ans &&
+								(ans.type === 33 || ans.type === undefined) &&
+								typeof ans.data === "string"
+						)
+							.map((ans: any) => {
+								const parts = ans.data.trim().split(/\s+/);
+								if (parts.length < 4) return null;
+								const priority = Number(parts[0]);
+								const weight = Number(parts[1]);
+								const port = Number(parts[2]);
+								const target = parts[3].replace(/\.$/, "");
+								if (
+									!Number.isFinite(priority) ||
+									!Number.isFinite(weight) ||
+									!Number.isInteger(port) ||
+									port < 1 ||
+									port > 65535 ||
+									!target
+								) {
+									return null;
+								}
+								return { priority, weight, port, target };
+							})
+							.filter(
+								(
+									rec: {
+										priority: number;
+										weight: number;
+										port: number;
+										target: string;
+									} | null
+								): rec is {
+									priority: number;
+									weight: number;
+									port: number;
+									target: string;
+								} => rec !== null
+							)
+							.sort((a, b) => a.priority - b.priority || b.weight - a.weight);
+
+						if (records.length > 0) {
+							connectUrl = new URL(
+								`java://${records[0].target}:${records[0].port}`
+							);
+						}
+					}
 				}
-			);
-			const dnsResponse = await dns.json();
-			if (dnsResponse.Answer?.length) {
-				const data = dnsResponse.Answer[0].data.split(" ");
-				const port = data[2];
-				const hostname = data[3];
-				connectUrl = new URL(`java://${hostname}:${port}`);
-			}
-		} catch {}
+			} catch {}
+		}
 		if (this.closed) return;
 		const conn = await connect_tcp(
 			connectUrl ? connectUrl.host : this.url.host
@@ -142,17 +190,11 @@ export class Connection {
 
 		// epoxy -> process -> (hopefully) eagler task
 		(async () => {
-			let backlog = 0;
-			const reader = eagerlyPoll<Buffer>(
-				conn.read
-					.pipeThrough(bufferTransformer())
-					.pipeThrough(impl.decryptor.transform)
-					.pipeThrough(lengthTransformer())
-					.pipeThrough(impl.decompressor.transform)
-					.getReader(),
-				100,
-				() => backlog++
-			).getReader();
+			const reader = conn.read
+				.pipeThrough(bufferTransformer())
+				.pipeThrough(impl.decryptor.transform)
+				.pipeThrough(lengthTransformer())
+				.getReader();
 			this.epoxyReader = reader;
 
 			try {
@@ -160,8 +202,8 @@ export class Connection {
 					const { done, value } = await reader.read();
 					if (done || !value) break;
 
-					await impl.epoxyRead(value);
-					backlog--;
+					const packet = await impl.decompressor.transform(value);
+					await impl.epoxyRead(packet);
 				}
 			} catch (err) {
 				if (!this.closed) {
@@ -174,12 +216,7 @@ export class Connection {
 
 		// eagler -> process -> (hopefully) epoxy task
 		(async () => {
-			let backlog = 0;
-			const reader = eagerlyPoll<Buffer>(
-				this.processIn,
-				100,
-				() => backlog++
-			).getReader();
+			const reader = this.processIn;
 			this.eaglerReader = reader;
 
 			try {
@@ -187,7 +224,6 @@ export class Connection {
 					const { done, value } = await reader.read();
 					if (done || !value) break;
 					await impl.eaglerRead(value);
-					backlog--;
 				}
 			} catch (err) {
 				if (!this.closed) {

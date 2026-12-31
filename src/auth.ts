@@ -456,20 +456,49 @@ export async function minecraftAuth(msToken: string): Promise<string> {
 	return mcAuth(xstsInfo.token, xstsInfo.userHash);
 }
 
+export class JoinServerError extends Error {
+	constructor(
+		message: string,
+		public readonly status?: number
+	) {
+		super(message);
+		this.name = "JoinServerError";
+	}
+}
+
 export async function joinServer(
 	mcToken: string,
 	digest: string,
 	uuid: string
 ) {
-	await epoxyFetch("https://sessionserver.mojang.com/session/minecraft/join", {
-		headers: {
-			"Content-Type": "application/json",
-		},
-		method: "POST",
-		body: JSON.stringify({
-			selectedProfile: uuid,
-			serverId: digest,
-			accessToken: mcToken,
-		}),
-	});
+	const res = await epoxyFetch(
+		"https://sessionserver.mojang.com/session/minecraft/join",
+		{
+			headers: {
+				"Content-Type": "application/json",
+			},
+			method: "POST",
+			body: JSON.stringify({
+				selectedProfile: uuid,
+				serverId: digest,
+				accessToken: mcToken,
+			}),
+		}
+	);
+	if (!res.ok) {
+		let detail = "";
+		try {
+			const body = await res.json();
+			if (body && typeof body === "object") {
+				detail = authErrorMessage(body as AuthErrorResponse);
+			}
+		} catch {
+			// Mojang may return an empty or non-JSON body on error
+		}
+		const statusText = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+		throw new JoinServerError(
+			`Mojang session join failed (${statusText})${detail ? `: ${detail}` : ""}`,
+			res.status
+		);
+	}
 }

@@ -150,6 +150,18 @@ export function bytesToUuid(byteArray: number[]) {
 	return uuid;
 }
 
+export function uuidToBytes(uuid: string): number[] {
+	const hex = uuid.replace(/-/g, "");
+	if (hex.length !== 32 || !/^[0-9a-fA-F]{32}$/.test(hex)) {
+		throw new Error(`Invalid UUID: ${uuid}`);
+	}
+	const bytes: number[] = [];
+	for (let i = 0; i < 32; i += 2) {
+		bytes.push(parseInt(hex.slice(i, i + 2), 16));
+	}
+	return bytes;
+}
+
 function gfmult(a: number, b: number) {
 	let result = 0;
 	let shiftEscapesField = 0;
@@ -549,43 +561,50 @@ export function encryptRSA(data: Uint8Array, n: bigint, e: bigint): Uint8Array {
 		}
 		return result;
 	};
-	// thank you jippity
-	const pkcs1v15Pad = (messageBytes: Uint8Array, n: bigint) => {
+	const nBytes = Math.ceil(n.toString(16).length / 2);
+	const pkcs1v15Pad = (messageBytes: Uint8Array) => {
 		const messageLength = messageBytes.length;
-		const nBytes = Math.ceil(n.toString(16).length / 2);
 
 		if (messageLength > nBytes - 11) {
 			throw new Error("Message too long for RSA encryption");
 		}
 
 		const paddingLength = nBytes - messageLength - 3;
-		const padding = Array(paddingLength).fill(0xff);
+		const padding = new Uint8Array(paddingLength);
+		const rand = new Uint8Array(paddingLength * 2);
+		let filled = 0;
+		while (filled < paddingLength) {
+			crypto.getRandomValues(rand);
+			for (let i = 0; i < rand.length && filled < paddingLength; i++) {
+				if (rand[i] !== 0) {
+					padding[filled++] = rand[i];
+				}
+			}
+		}
 
-		return BigInt(
-			"0x" +
-				[
-					"00",
-					"02",
-					...padding.map((byte) => byte.toString(16).padStart(2, "0")),
-					"00",
-					...Array.from(messageBytes).map((byte: any) =>
-						byte.toString(16).padStart(2, "0")
-					),
-				].join("")
-		);
+		const block = new Uint8Array(nBytes);
+		block[0] = 0x00;
+		block[1] = 0x02;
+		block.set(padding, 2);
+		block[2 + paddingLength] = 0x00;
+		block.set(messageBytes, 3 + paddingLength);
+
+		let val = 0n;
+		for (let i = 0; i < block.length; i++) {
+			val = (val << 8n) | BigInt(block[i]);
+		}
+		return val;
 	};
-	const paddedMessage = pkcs1v15Pad(data, n);
-	let int = modExp(paddedMessage, e, n);
+	const paddedMessage = pkcs1v15Pad(data);
+	const encrypted = modExp(paddedMessage, e, n);
 
-	let hex = int.toString(16);
-	if (hex.length % 2) {
-		hex = "0" + hex;
+	const out = new Uint8Array(nBytes);
+	let v = encrypted;
+	for (let i = nBytes - 1; i >= 0; i--) {
+		out[i] = Number(v & 0xffn);
+		v >>= 8n;
 	}
-
-	// ????
-	return new Uint8Array(
-		Array.from(hex.match(/.{2}/g) || []).map((byte) => parseInt(byte, 16))
-	);
+	return out;
 }
 
 function sha1(data: Uint8Array): Uint8Array {

@@ -24,17 +24,23 @@ async function compress(buf: Buffer): Promise<Buffer> {
 	const compressor = new CompressionStream("deflate");
 
 	const writer = compressor.writable.getWriter();
-	writer.write(buf.inner as BufferSource);
-	writer.close();
+	const writeDone = writer
+		.write(buf.inner as BufferSource)
+		.then(() => writer.close())
+		.catch(() => {});
 
 	const data = Buffer.new();
 
 	const reader = compressor.readable.getReader();
-	while (true) {
-		const { done, value } = await reader.read();
-		if (done || !value) break;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done || !value) break;
 
-		data.extend(new Buffer(value));
+			data.extend(new Buffer(value));
+		}
+	} finally {
+		await writeDone;
 	}
 
 	return data;
@@ -43,18 +49,24 @@ async function compress(buf: Buffer): Promise<Buffer> {
 async function decompress(buf: Buffer): Promise<Buffer> {
 	const compressor = new DecompressionStream("deflate");
 
-	let writer = compressor.writable.getWriter();
-	writer.write(buf.inner as BufferSource);
-	writer.close();
+	const writer = compressor.writable.getWriter();
+	const writeDone = writer
+		.write(buf.inner as BufferSource)
+		.then(() => writer.close())
+		.catch(() => {});
 
 	const data = Buffer.new();
 
 	const reader = compressor.readable.getReader();
-	while (true) {
-		const { done, value } = await reader.read();
-		if (done || !value) break;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done || !value) break;
 
-		data.extend(new Buffer(value));
+			data.extend(new Buffer(value));
+		}
+	} finally {
+		await writeDone;
 	}
 
 	return data;
@@ -79,7 +91,6 @@ export function lengthTransformer(): TransformStream<Buffer> {
 	let currentSize = -1;
 	return new TransformStream({
 		transform(chunk, controller) {
-			const start = performance.now();
 			currentPacket.extend(chunk);
 			while (true) {
 				if (currentSize === -1) {
@@ -87,7 +98,13 @@ export function lengthTransformer(): TransformStream<Buffer> {
 					try {
 						size = currentPacket.readVarInt();
 					} catch (err) {
-						break;
+						if (err instanceof Error && err.message === "data too small") {
+							break;
+						}
+						throw err;
+					}
+					if (size < 0) {
+						throw new Error(`Invalid packet length: ${size}`);
 					}
 					currentSize = size;
 				}
@@ -107,31 +124,20 @@ export function lengthTransformer(): TransformStream<Buffer> {
 
 export class Decompressor {
 	compressionThresh: number = -1;
-	transform: TransformStream<Buffer>;
 
-	constructor() {
-		const self = this;
-		this.transform = new TransformStream({
-			async transform(chunk, controller) {
-				const start = performance.now();
-				if (self.compressionThresh === -1) {
-					controller.enqueue(chunk);
-					return;
-				}
+	async transform(chunk: Buffer): Promise<Buffer> {
+		if (this.compressionThresh < 0) {
+			return chunk;
+		}
 
-				const len = chunk.readVarInt();
-
-				if (len >= self.compressionThresh) {
-					controller.enqueue(await decompress(chunk));
-				} else if (len == 0) {
-					controller.enqueue(chunk);
-				} else {
-					throw new Error(
-						"Decompressor: server sent compressed packet below threshold"
-					);
-				}
-			},
-		});
+		const len = chunk.readVarInt();
+		if (len < 0) {
+			throw new Error(`Decompressor: invalid uncompressed length ${len}`);
+		}
+		if (len === 0) {
+			return chunk;
+		}
+		return await decompress(chunk);
 	}
 }
 
@@ -139,7 +145,7 @@ export class Compressor {
 	compressionThresh: number = -1;
 
 	async transform(chunk: Buffer): Promise<Buffer> {
-		if (this.compressionThresh === -1) {
+		if (this.compressionThresh < 0) {
 			return chunk;
 		}
 

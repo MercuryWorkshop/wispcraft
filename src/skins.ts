@@ -21,35 +21,65 @@ interface Tex {
 
 async function getTextureDataByProfileResponse(
 	resp: Response
-): Promise<TexUrls> {
+): Promise<TexUrls | null> {
+	if (resp.status === 204 || resp.status === 404) {
+		return null;
+	}
+	if (!resp.ok) {
+		throw new Error(`Profile request failed with HTTP ${resp.status}`);
+	}
 	const response = await resp.json();
-	const parsed = JSON.parse(atob(response.properties[0].value));
+	const prop =
+		response?.properties?.find((p: any) => p?.name === "textures") ??
+		response?.properties?.[0];
+	if (!prop?.value) {
+		return null;
+	}
+	const parsed = JSON.parse(atob(prop.value));
 	return {
-		skin: parsed.textures.SKIN.url,
-		cape: parsed.textures.CAPE?.url,
-		slim: parsed.metadata?.model == "slim",
+		skin: parsed.textures?.SKIN?.url ?? "",
+		cape: parsed.textures?.CAPE?.url ?? "",
+		slim: parsed.textures?.SKIN?.metadata?.model === "slim",
 	};
+}
+
+async function fetchFallbackTexture(
+	fallbackUrl: string
+): Promise<Response | null> {
+	if (!fallbackUrl) {
+		return null;
+	}
+	try {
+		const resp = await epoxyFetch(fallbackUrl);
+		return resp.ok ? resp : null;
+	} catch {
+		return null;
+	}
 }
 
 async function funkyFetch(
 	uuid: string,
 	fallbackUrl: string,
 	isCape: boolean
-): Promise<Response> {
+): Promise<Response | null> {
 	if (!uuid || fetchMode2) {
-		try {
-			return await epoxyFetch(fallbackUrl);
-		} catch (e) {
-			return new Response();
-		}
+		return await fetchFallbackTexture(fallbackUrl);
 	}
 	try {
-		return window.fetch(
+		const resp = await window.fetch(
 			"https://crafthead.net/" + (isCape ? "cape" : "skin") + "/" + uuid
 		);
+		if (resp.ok) {
+			return resp;
+		}
+		if (resp.status === 404) {
+			return await fetchFallbackTexture(fallbackUrl);
+		}
+		fetchMode2 = true;
+		return await fetchFallbackTexture(fallbackUrl);
 	} catch (e) {
 		fetchMode2 = true;
-		return await funkyFetch(uuid, fallbackUrl, isCape);
+		return await fetchFallbackTexture(fallbackUrl);
 	}
 }
 
@@ -57,6 +87,7 @@ async function funnyFetch(url: string): Promise<Tex> {
 	let cape = "";
 	let slim = false;
 	let uuid = "";
+	let textureUrl = url;
 	try {
 		if (url.startsWith("profile://")) {
 			uuid = url.slice(10);
@@ -66,19 +97,28 @@ async function funnyFetch(url: string): Promise<Tex> {
 			const texData = await getTextureDataByProfileResponse(
 				await window.fetch(prefix + uuid)
 			);
-			url = texData.skin;
+			if (!texData) {
+				return {
+					skin: Buffer.new(),
+					cape: Buffer.new(),
+					slim: false,
+				};
+			}
+			textureUrl = texData.skin;
 			cape = texData.cape;
 			slim = texData.slim;
 		}
+		const skinResp = textureUrl
+			? await funkyFetch(uuid, textureUrl, false)
+			: null;
+		const capeResp = cape ? await funkyFetch(uuid, cape, true) : null;
 		return {
-			skin: await responseToSkin(await funkyFetch(uuid, url, false)),
-			cape: cape
-				? await responseToCape(await funkyFetch(uuid, cape, true))
-				: Buffer.new(),
+			skin: skinResp ? await responseToSkin(skinResp) : Buffer.new(),
+			cape: capeResp ? await responseToCape(capeResp) : Buffer.new(),
 			slim,
 		};
 	} catch (e) {
-		if (fetchMode) {
+		if (fetchMode || !url.startsWith("profile://")) {
 			return {
 				skin: Buffer.new(),
 				cape: Buffer.new(),
@@ -154,6 +194,9 @@ function copyRawPixels(
 async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 	let jimpImage = await blobToImageData(blob),
 		height = jimpImage.height;
+	if (jimpImage.width !== 64 || (height !== 64 && height !== 32)) {
+		return new Uint8Array(0);
+	}
 	if (height != 64) {
 		// assume 32 height skin
 		let imageOut = makeImageData(64, 64);
@@ -312,7 +355,7 @@ async function toEaglerSkin(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
 
 	const newBuff = new Uint8Array(16384);
 	const bitmap = jimpImage.data;
-	for (let i = 1; i < 64 ** 2; i++) {
+	for (let i = 0; i < 64 ** 2; i++) {
 		const bytePos = i * 4;
 		// red, green, blue, alpha => alpha, blue, green, red
 		newBuff[bytePos] = bitmap[bytePos + 3];
@@ -328,24 +371,30 @@ async function responseToSkin(response: Response): Promise<Buffer> {
 }
 
 async function toEaglerCape(blob: Blob): Promise<Uint8Array<ArrayBuffer>> {
+	const img = await blobToImageData(blob);
+	if (img.width < 23 || img.height < 22) {
+		return new Uint8Array(0);
+	}
 	const skinOut = new Uint8Array(1173);
-	const skinIn = (await blobToImageData(blob)).data;
+	const skinIn = img.data;
+	const stride = img.width;
 	let i, j;
 	for (let y = 0; y < 17; ++y) {
 		for (let x = 0; x < 22; ++x) {
-			i = (y * 32 + x) << 2;
+			i = (y * stride + x) << 2;
 			j = (y * 23 + x) * 3;
-			skinOut[j] = skinIn[i + 1];
-			skinOut[j + 1] = skinIn[i + 2];
-			skinOut[j + 2] = skinIn[i + 3];
+			// Canvas RGBA -> Eagler 23x17 BGR
+			skinOut[j] = skinIn[i + 2];
+			skinOut[j + 1] = skinIn[i + 1];
+			skinOut[j + 2] = skinIn[i];
 		}
 	}
 	for (let y = 0; y < 11; ++y) {
-		i = ((y + 11) * 32 + 22) << 2;
+		i = ((y + 11) * stride + 22) << 2;
 		j = ((y + 6) * 23 + 22) * 3;
-		skinOut[j] = skinIn[i + 1];
-		skinOut[j + 1] = skinIn[i + 2];
-		skinOut[j + 2] = skinIn[i + 3];
+		skinOut[j] = skinIn[i + 2];
+		skinOut[j + 1] = skinIn[i + 1];
+		skinOut[j + 2] = skinIn[i];
 	}
 	return skinOut;
 }
@@ -392,7 +441,16 @@ export async function handleSkinCape(
 			const url = new TextDecoder().decode(
 				packet.take(packet.take(2).readUShort()).inner
 			);
-			if (new URL(url).hostname != "textures.minecraft.net") {
+			let parsedUrl: URL;
+			try {
+				parsedUrl = new URL(url);
+			} catch {
+				return Buffer.new();
+			}
+			if (
+				(parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") ||
+				parsedUrl.hostname !== "textures.minecraft.net"
+			) {
 				return Buffer.new();
 			}
 			const out = await lookUpInCache(url);

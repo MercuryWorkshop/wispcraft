@@ -91,20 +91,17 @@ export class Buffer {
 		this.extend(new Buffer([num >> 8, num & 0xff]));
 	}
 
-	readLong(): number {
-		let ret = 0;
-		for (let i = 0; i < 8; i++) {
-			ret |= this.get(i) << (i * 8);
-		}
-		this.take(8);
-		return ret;
+	readLong(): bigint {
+		const bytes = this.take(8).inner;
+		const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+		return view.getBigInt64(0, false);
 	}
 
-	writeLong(num: number) {
-		for (let i = 0; i < 8; i++) {
-			this.extend(new Buffer([num & 0xff]));
-			num >>= 8;
-		}
+	writeLong(num: number | bigint) {
+		const bytes = new Uint8Array(8);
+		const view = new DataView(bytes.buffer);
+		view.setBigInt64(0, BigInt(num), false);
+		this.extend(new Buffer(bytes));
 	}
 
 	// you can probably make this better
@@ -115,6 +112,9 @@ export class Buffer {
 		let byte: number;
 
 		do {
+			if (shift >= 35) {
+				throw new Error("VarInt is too big");
+			}
 			if (index >= this.inner.length) {
 				throw new Error("data too small");
 			}
@@ -129,17 +129,18 @@ export class Buffer {
 
 	readVariableData(): Buffer {
 		const len = this.readVarInt();
-		if (!len) throw new Error("data too small");
+		if (len < 0) throw new Error("invalid length");
 		return this.take(len);
 	}
 
 	writeVarInt(num: number) {
+		let v = num >>> 0;
 		const buffer: number[] = [];
-		while (num > 127) {
-			buffer.push((num & 127) | 128);
-			num >>>= 7;
+		while (v > 127) {
+			buffer.push((v & 127) | 128);
+			v >>>= 7;
 		}
-		buffer.push(num);
+		buffer.push(v);
 		this.extend(new Buffer(buffer));
 	}
 

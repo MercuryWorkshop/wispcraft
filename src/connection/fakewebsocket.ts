@@ -172,7 +172,13 @@ class SettingsWS extends EventTarget {
 			showUI();
 			let str = "Settings UI launched.";
 			let enc = new TextEncoder().encode(str);
-			let eag = Uint8Array.from([0xff, 0x08, enc.length, ...enc]);
+			let eag = Uint8Array.from([
+				0xff,
+				0x08,
+				(enc.length >> 8) & 0xff,
+				enc.length & 0xff,
+				...enc,
+			]);
 			this.dispatchEvent(new MessageEvent("message", { data: eag }));
 			this.dispatchEvent(new CloseEvent("close"));
 		}
@@ -320,7 +326,7 @@ class AutoWS extends EventTarget {
 		let flag3 = false;
 		const url = new URL(uri);
 		this.inner = null;
-		this.url = url.protocol + "//java://" + url.hostname;
+		this.url = url.protocol + "//java://" + url.host;
 		const el = (event: Event) => {
 			switch (event.type.toLowerCase()) {
 				case "close":

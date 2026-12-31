@@ -1,5 +1,5 @@
 import { VERSION } from "./consts";
-import { type AuthStore } from ".";
+import { refreshCurrentAuth, type AuthStore } from ".";
 import { Buffer } from "./buffer";
 import { BytesWriter, Compressor, Decompressor } from "./connection/framer";
 import {
@@ -11,10 +11,10 @@ import {
 	makeSharedSecret,
 	mchash,
 	offlineUUID,
+	uuidToBytes,
 } from "./connection/crypto";
 import { handleSkinCape } from "./skins";
-import "./auth";
-import { joinServer } from "./auth";
+import { joinServer, JoinServerError } from "./auth";
 
 enum State {
 	Handshaking = 0x00,
@@ -261,9 +261,7 @@ export class EaglerProxy {
 						let fakelogin = new Packet(Clientbound.EAG_AllowLogin);
 						if (this.authStore.user) {
 							fakelogin.writeString(this.authStore.user.name);
-							fakelogin.writeBytes(
-								this.authStore.user.id.split("").map((x) => parseInt(x))
-							);
+							fakelogin.writeBytes(uuidToBytes(this.authStore.user.id));
 						} else {
 							fakelogin.writeString(this.offlineUsername);
 							fakelogin.writeBytes(offlineUUID(this.offlineUsername));
@@ -296,26 +294,32 @@ export class EaglerProxy {
 				// eagler does not send status packets
 				break;
 			case State.Login:
-			case State.Play:
-				let pk = packet.readVarInt(false)!;
-				switch (pk) {
-					case getVersionPacketId(
+			case State.Play: {
+				const pk = packet.readVarInt(false);
+				if (
+					pk ===
+					getVersionPacketId(
 						this.protocol,
 						PacketType.Serverbound,
 						"PluginMessage"
-					):
-						let fard = packet.copy();
-						fard.readVarInt();
-						let tag = fard.readString();
-						if (tag.startsWith("EAG|")) {
-							if (tag == "EAG|Skins-1.8" || tag == "EAG|Capes-1.8") {
-								let isCape = tag[4] == "C";
-								let data = fard.take(fard.length);
-								handleSkinCape(isCape, data).then((buf) => {
+					)
+				) {
+					const copy = packet.copy();
+					copy.readVarInt();
+					const tag = copy.readString();
+					if (tag.startsWith("EAG|")) {
+						if (
+							tag.startsWith("EAG|Skins-") ||
+							tag.startsWith("EAG|Capes-")
+						) {
+							const isCape = tag.startsWith("EAG|Capes-");
+							const data = copy.take(copy.length);
+							handleSkinCape(isCape, data)
+								.then((buf) => {
 									if (buf.length == 0) {
 										return;
 									}
-									let resp = new Packet(
+									const resp = new Packet(
 										getVersionPacketId(
 											this.protocol,
 											PacketType.Clientbound,
@@ -325,14 +329,17 @@ export class EaglerProxy {
 									resp.writeString(tag);
 									resp.extend(buf);
 									this.eagler.write(resp).catch(() => {});
+								})
+								.catch((err) => {
+									console.error("Failed to handle skin/cape request:", err);
 								});
-							}
-							break;
 						}
-					default:
-						await this.net.write(packet);
 						break;
+					}
 				}
+				await this.net.write(packet);
+				break;
+			}
 		}
 	}
 
@@ -361,9 +368,12 @@ export class EaglerProxy {
 							data: {
 								cache: false,
 								icon: false,
-								online: body.players.online,
-								max: body.players.max,
-								players: [body.version.name, "\u00A77\u00A7o(Wispcraft)"],
+								online: body.players?.online ?? 0,
+								max: body.players?.max ?? 0,
+								players: [
+									body.version?.name ?? "",
+									"\u00A77\u00A7o(Wispcraft)",
+								],
 							},
 						};
 
@@ -466,11 +476,29 @@ export class EaglerProxy {
 								exponent
 							);
 							try {
-								await joinServer(
-									this.authStore.yggToken,
-									digest,
-									this.authStore.user.id
-								);
+								try {
+									await joinServer(
+										this.authStore.yggToken,
+										digest,
+										this.authStore.user.id
+									);
+								} catch (err) {
+									if (
+										err instanceof JoinServerError &&
+										(err.status === 401 || err.status === 403) &&
+										this.authStore.msToken &&
+										(await refreshCurrentAuth().catch(() => false)) &&
+										this.authStore.user
+									) {
+										await joinServer(
+											this.authStore.yggToken,
+											digest,
+											this.authStore.user.id
+										);
+									} else {
+										throw err;
+									}
+								}
 							} catch (err) {
 								console.error(
 									"Failed to authenticate with Mojang session server:",
@@ -487,40 +515,45 @@ export class EaglerProxy {
 							let response = new Packet(Serverbound.EncryptionResponse);
 							response.writeVariableData(new Buffer(encrypedSecret));
 							response.writeVariableData(new Buffer(encryptedChallenge));
+							// Seed decryptor before flushing EncryptionResponse so a fast
+							// encrypted reply from the server can never race ahead of seeding.
+							this.decryptor.seed(sharedSecret);
 							await this.net.write(response);
 							this.encryptor.seed(sharedSecret);
-							this.decryptor.seed(sharedSecret);
 						}
 						break;
 					default:
 						console.error("Unhandled login packet: " + pk);
 				}
 				break;
-			case State.Play:
-				switch (packet.readVarInt(false)) {
-					case Clientbound.SetCompressionPlay:
-						if (this.protocol == 47) {
-							packet.readVarInt();
-							let threshold = packet.readVarInt();
-							this.decompressor.compressionThresh = threshold;
-							this.compressor.compressionThresh = threshold;
-							break;
-						}
-					case getVersionPacketId(
+			case State.Play: {
+				const pkId = packet.readVarInt(false);
+				if (this.protocol == 47 && pkId === Clientbound.SetCompressionPlay) {
+					packet.readVarInt();
+					const threshold = packet.readVarInt();
+					this.decompressor.compressionThresh = threshold;
+					this.compressor.compressionThresh = threshold;
+					break;
+				}
+				if (
+					pkId ===
+					getVersionPacketId(
 						this.protocol,
 						PacketType.Clientbound,
 						"PluginMessage"
-					):
-						let pk = packet.copy();
-						pk.readVarInt();
-						let tag = pk.readString();
-						if (tag.startsWith("EAG|")) {
-							break;
-						}
-					default:
-						// send rest of packet to eagler
-						await this.eagler.write(packet);
+					)
+				) {
+					const copy = packet.copy();
+					copy.readVarInt();
+					const tag = copy.readString();
+					if (tag.startsWith("EAG|")) {
+						break;
+					}
 				}
+				// send rest of packet to eagler
+				await this.eagler.write(packet);
+				break;
+			}
 		}
 	}
 

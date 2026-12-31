@@ -222,6 +222,46 @@ export async function authenticateAccount(
 	}
 }
 
+export async function refreshCurrentAuth(): Promise<boolean> {
+	const currentUser = authstore.user;
+	let currentToken = authstore.msToken;
+	if (!currentUser || !currentToken) {
+		return false;
+	}
+	const gen = authGeneration;
+	let yggToken: string;
+	if (currentToken.expires < Date.now()) {
+		currentToken = await refreshToken(currentToken.refresh);
+		yggToken = await minecraftAuth(currentToken.access);
+	} else {
+		try {
+			yggToken = await minecraftAuth(currentToken.access);
+		} catch {
+			currentToken = await refreshToken(currentToken.refresh);
+			yggToken = await minecraftAuth(currentToken.access);
+		}
+	}
+	const user = await getProfile(yggToken);
+	saveAccount(
+		{
+			id: user.id,
+			username: user.name,
+			token: yggToken,
+			ms: currentToken,
+		},
+		currentUser.name
+	);
+	if (!isCurrentAuthGeneration(gen)) {
+		return false;
+	}
+	authstore.msToken = currentToken;
+	authstore.yggToken = yggToken;
+	authstore.user = user;
+	localStorage["wispcraft_last_used_account"] = user.name;
+	notifyAuthStateChange();
+	return true;
+}
+
 if (localStorage["wispcraft_accounts"]) {
 	const account = getLastUsedAccount();
 	if (account) {
@@ -256,7 +296,19 @@ window.fetch = async function (url: RequestInfo | URL, init?: RequestInit) {
 	try {
 		return await nativeFetch(url, init);
 	} catch (e) {
-		return await epoxyFetch("" + url, init);
+		if (url instanceof Request) {
+			const reqInit: RequestInit = {
+				method: url.method,
+				headers: url.headers,
+				body:
+					url.method !== "GET" && url.method !== "HEAD"
+						? await url.clone().arrayBuffer()
+						: undefined,
+				...init,
+			};
+			return await epoxyFetch(url.url, reqInit);
+		}
+		return await epoxyFetch(url instanceof URL ? url.href : url, init);
 	}
 };
 
