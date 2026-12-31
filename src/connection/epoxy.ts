@@ -5,46 +5,132 @@ import initEpoxy, {
 	EpoxyClientOptions,
 	EpoxyHandlers,
 } from "@mercuryworkshop/epoxy-tls";
-import { setWispUrl } from "..";
+import {
+	addPendingWispUrl,
+	normalizeWispUrl,
+	removePendingWispUrl,
+	setWispUrl,
+} from "..";
 
 let connectedwisp = "";
 
 let epoxy: EpoxyClient | null = null;
 
-let resolver;
-let initpromise = new Promise((r) => (resolver = r));
-let initted = false;
+let wasmInitPromise: Promise<void> | null = null;
+let initpromise: Promise<void> = Promise.resolve();
+let wispGeneration = 0;
+let latestSetGeneration = 0;
+let committedGeneration = 0;
 
-export async function initWisp(wisp: string) {
-	if (!initted) {
-		initted = true;
-		await initEpoxy();
+async function ensureEpoxyInit(): Promise<void> {
+	if (!wasmInitPromise) {
+		wasmInitPromise = (async () => {
+			await initEpoxy();
 
-		self.Request = new Proxy(self.Request, {
-			construct(target, [input, init]) {
-				return new target(input || "about:blank", init);
-			},
+			self.Request = new Proxy(self.Request, {
+				construct(target, [input, init]) {
+					return new target(input || "about:blank", init);
+				},
+			});
+		})().catch((err) => {
+			wasmInitPromise = null;
+			throw err;
 		});
 	}
+	await wasmInitPromise;
+}
 
+function createEpoxyClient(wisp: string): EpoxyClient {
 	const options = new EpoxyClientOptions();
 	options.wisp_v2 = false;
 	options.udp_extension_required = false;
-	connectedwisp = wisp;
-	epoxy = new EpoxyClient(wisp, options);
-	resolver();
+	return new EpoxyClient(wisp, options);
 }
 
-export function set_wisp_server(wisp_url: string) {
-	initpromise = new Promise((r) => (resolver = r));
-	setWispUrl(wisp_url);
-	initWisp(wisp_url);
+export function initWisp(wisp: string): Promise<void> {
+	const normalized = normalizeWispUrl(wisp);
+	const gen = ++wispGeneration;
+
+	const promise = (async () => {
+		await ensureEpoxyInit();
+		if (committedGeneration > gen) {
+			return;
+		}
+
+		const client = createEpoxyClient(normalized);
+		if (committedGeneration > gen) {
+			try {
+				client.free();
+			} catch {}
+			return;
+		}
+
+		const previous = epoxy;
+		connectedwisp = normalized;
+		epoxy = client;
+		committedGeneration = gen;
+		if (previous) {
+			try {
+				previous.free();
+			} catch {}
+		}
+	})();
+
+	initpromise = promise;
+	return promise;
+}
+
+export async function set_wisp_server(wisp_url: string): Promise<string | null> {
+	const normalized = normalizeWispUrl(wisp_url);
+	const gen = ++wispGeneration;
+	latestSetGeneration = gen;
+
+	await ensureEpoxyInit();
+	if (gen !== latestSetGeneration) {
+		return null;
+	}
+
+	const candidate = createEpoxyClient(normalized);
+	addPendingWispUrl(normalized);
+	try {
+		await candidate.replace_stream_provider();
+	} catch (err) {
+		try {
+			candidate.free();
+		} catch {}
+		throw err;
+	} finally {
+		removePendingWispUrl(normalized);
+	}
+
+	if (gen !== latestSetGeneration) {
+		try {
+			candidate.free();
+		} catch {}
+		return null;
+	}
+
+	const previous = epoxy;
+	setWispUrl(normalized);
+	connectedwisp = normalized;
+	epoxy = candidate;
+	committedGeneration = gen;
+	initpromise = Promise.resolve();
+	if (previous) {
+		try {
+			previous.free();
+		} catch {}
+	}
+	return normalized;
 }
 
 export async function reconnect() {
 	await initpromise;
+	if (!epoxy) {
+		throw new Error("Wisp client is not initialized");
+	}
 
-	await epoxy!.replace_stream_provider();
+	await epoxy.replace_stream_provider();
 }
 
 export async function epoxyFetch(url: string, opts?: any): Promise<Response> {

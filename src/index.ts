@@ -63,18 +63,48 @@ export function clearAuthStore() {
 	authstore.msToken = null;
 }
 
-export function setWispUrl(wisp: string) {
-	const wispUrlUrl = new URL(wisp);
+const pendingWispUrls = new Map<string, number>();
+
+export function normalizeWispUrl(wisp: string): string {
+	const trimmed = wisp.trim();
+	const wispUrlUrl = new URL(trimmed);
+	if (wispUrlUrl.protocol !== "ws:" && wispUrlUrl.protocol !== "wss:") {
+		throw new Error("Wisp URL must start with ws:// or wss://");
+	}
 	if (!wispUrlUrl.pathname.endsWith("/")) {
 		wispUrlUrl.pathname += "/";
 	}
-	wispUrl = wispUrlUrl.href;
+	return wispUrlUrl.href;
+}
+
+export function addPendingWispUrl(url: string) {
+	pendingWispUrls.set(url, (pendingWispUrls.get(url) ?? 0) + 1);
+}
+
+export function removePendingWispUrl(url: string) {
+	const count = pendingWispUrls.get(url) ?? 0;
+	if (count <= 1) {
+		pendingWispUrls.delete(url);
+	} else {
+		pendingWispUrls.set(url, count - 1);
+	}
+}
+
+export function isWispUrl(uri: string | URL): boolean {
+	const uriStr = typeof uri === "string" ? uri : uri.href;
+	return uriStr === wispUrl || (pendingWispUrls.get(uriStr) ?? 0) > 0;
+}
+
+export function setWispUrl(wisp: string): string {
+	wispUrl = normalizeWispUrl(wisp);
+	return wispUrl;
 }
 
 try {
 	setWispUrl(wispUrl);
 } catch (e) {
 	console.error(e);
+	wispUrl = DEFAULT_WISP_URL;
 }
 
 export function getLoggedInAccounts(): TokenStore[] | undefined {

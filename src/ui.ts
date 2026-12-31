@@ -12,20 +12,61 @@ import {
 	wispUrl,
 } from ".";
 import { startDeviceCodeAuth, getProfile, minecraftAuth } from "./auth";
-import { reconnect, set_wisp_server } from "./connection/epoxy";
+import { set_wisp_server } from "./connection/epoxy";
 // @ts-ignore
 import workshop from "./img/workshop.png";
 
-let keydownListeners: Array<EventListenerOrEventListenerObject> = [];
-const nativeAddEventListener = window.addEventListener;
+type KeydownListenerEntry = {
+	listener: EventListenerOrEventListenerObject;
+	options?: boolean | AddEventListenerOptions;
+};
+
+let keydownListeners: KeydownListenerEntry[] = [];
+const nativeAddEventListener = window.addEventListener.bind(window);
+const nativeRemoveEventListener = window.removeEventListener.bind(window);
+
+const getCapture = (options?: boolean | EventListenerOptions) =>
+	typeof options === "boolean" ? options : Boolean(options?.capture);
+
 window.addEventListener = (
 	type: string,
-	listener: EventListenerOrEventListenerObject
+	listener: EventListenerOrEventListenerObject | null,
+	options?: boolean | AddEventListenerOptions
 ) => {
-	if (type == "keydown") {
-		keydownListeners.push(listener);
+	if (type == "keydown" && listener) {
+		const capture = getCapture(options);
+		const exists = keydownListeners.some(
+			(entry) =>
+				entry.listener === listener && getCapture(entry.options) === capture
+		);
+		if (!exists) {
+			keydownListeners.push({ listener, options });
+		}
 	}
-	nativeAddEventListener(type, listener);
+	nativeAddEventListener(
+		type,
+		listener as EventListenerOrEventListenerObject,
+		options
+	);
+};
+
+window.removeEventListener = (
+	type: string,
+	listener: EventListenerOrEventListenerObject | null,
+	options?: boolean | EventListenerOptions
+) => {
+	if (type == "keydown" && listener) {
+		const capture = getCapture(options);
+		keydownListeners = keydownListeners.filter(
+			(entry) =>
+				!(entry.listener === listener && getCapture(entry.options) === capture)
+		);
+	}
+	nativeRemoveEventListener(
+		type,
+		listener as EventListenerOrEventListenerObject,
+		options
+	);
 };
 
 export function createUI() {
@@ -315,7 +356,7 @@ export function createUI() {
                 </div>
 
                 <div class="side" style="padding-right:1rem;color:rgba(248,250,252,0.8);">
-                    <svg id="close" onclick="document.querySelector('.settings-ui').classList.add('hidden');document.querySelector('.backdrop-blur').classList.add('hidden');" xmlns="http://www.w3.org/2000/svg" width="24" height="24" stroke="currentColor" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+                    <svg id="close" xmlns="http://www.w3.org/2000/svg" width="24" height="24" stroke="currentColor" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-x"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                 </div>
             </div>
 
@@ -327,7 +368,7 @@ export function createUI() {
             <div class="content shown" id="settings">
                 <div class="setting">
                     <p>Wisp Server</p>
-                    <input class="input" id="wisp_url" placeholder="${DEFAULT_WISP_URL}" value="${wispUrl}" />
+                    <input class="input" id="wisp_url" placeholder="${DEFAULT_WISP_URL}" />
                     <p id="save_status"><br /></p>
                     <p>Microsoft Accounts</p>
                     <select name="accounts" id="account_select" class="select">
@@ -365,19 +406,29 @@ export function createUI() {
 	) as HTMLSpanElement;
 	const aboutTab = document.querySelector("#about_tab") as HTMLSpanElement;
 
+	const closeButton = document.querySelector("#close") as SVGElement;
 	const wispInput = document.querySelector("#wisp_url") as HTMLInputElement;
+	wispInput.value = wispUrl;
 
-	wispInput.addEventListener("focusin", () =>
-		keydownListeners.map((listener) =>
-			window.removeEventListener("keydown", listener)
-		)
-	);
+	closeButton.addEventListener("click", () => {
+		if (document.activeElement === wispInput) {
+			wispInput.blur();
+		}
+		document.querySelector(".settings-ui")?.classList.add("hidden");
+		document.querySelector(".backdrop-blur")?.classList.add("hidden");
+	});
 
-	wispInput.addEventListener("focusout", () =>
-		keydownListeners.map((listener) =>
-			nativeAddEventListener("keydown", listener)
-		)
-	);
+	wispInput.addEventListener("focusin", () => {
+		for (const { listener, options } of keydownListeners) {
+			nativeRemoveEventListener("keydown", listener, options);
+		}
+	});
+
+	wispInput.addEventListener("focusout", () => {
+		for (const { listener, options } of keydownListeners) {
+			nativeAddEventListener("keydown", listener, options);
+		}
+	});
 	const saveStatus = document.querySelector(
 		"#save_status"
 	) as HTMLParagraphElement;
@@ -392,10 +443,6 @@ export function createUI() {
 	const accountStatus = document.querySelector(
 		"#account_status"
 	) as HTMLParagraphElement;
-
-	if (localStorage["wispcraft_wispurl"]) {
-		wispInput.value = localStorage["wispcraft_wispurl"] as string;
-	}
 
 	const setAccountError = (error: unknown) => {
 		accountStatus.textContent = "An error occurred: ";
@@ -444,24 +491,45 @@ export function createUI() {
 		renderAccountOptions(authstore.user?.name ?? "no-account");
 	});
 
-	let saveTi: any = -1;
+	let saveTi: ReturnType<typeof setTimeout> | null = null;
+	let wispSaveGen = 0;
 
 	wispInput.onchange = async () => {
-		if (saveTi != -1) {
+		const gen = ++wispSaveGen;
+		if (saveTi !== null) {
 			clearTimeout(saveTi);
-			saveTi = -1;
+			saveTi = null;
 		}
 		try {
-			const value = wispInput.value;
-			localStorage.setItem("wispcraft_wispurl", value);
-			set_wisp_server(value);
-			await reconnect();
-			saveStatus.innerText = `Wisp server set successfully!`;
+			const rawValue = wispInput.value.trim();
+			const isReset = rawValue === "";
+			const targetUrl = isReset ? DEFAULT_WISP_URL : rawValue;
+			saveStatus.textContent = "Connecting...";
+			const normalized = await set_wisp_server(targetUrl);
+			if (gen !== wispSaveGen || normalized === null) {
+				return;
+			}
+			if (isReset) {
+				localStorage.removeItem("wispcraft_wispurl");
+			} else {
+				localStorage.setItem("wispcraft_wispurl", normalized);
+			}
+			wispInput.value = normalized;
+			saveStatus.textContent = isReset
+				? "Wisp server reset to default!"
+				: "Wisp server set successfully!";
 		} catch (e) {
-			saveStatus.innerText = `An error occured: ${new String(e).toString()}`;
+			if (gen !== wispSaveGen) {
+				return;
+			}
+			const message = e instanceof Error ? e.message : String(e);
+			saveStatus.textContent = `An error occurred: ${message}`;
 		}
 		saveTi = setTimeout(() => {
-			saveStatus.innerHTML = "<br />";
+			if (gen === wispSaveGen) {
+				saveStatus.innerHTML = "<br />";
+				saveTi = null;
+			}
 		}, 5000);
 	};
 

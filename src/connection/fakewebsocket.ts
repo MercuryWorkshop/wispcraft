@@ -5,7 +5,7 @@ import {
 } from "@mercuryworkshop/epoxy-tls";
 import { COMMITHASH, VERSION } from "../consts";
 import { Connection } from ".";
-import { authstore, wispUrl } from "..";
+import { authstore, isWispUrl } from "..";
 import { Buffer } from "../buffer";
 import { showUI } from "../ui";
 import { epoxyWs } from "./epoxy";
@@ -511,7 +511,7 @@ const NativeWebSocket = WebSocket;
 export function makeFakeWebSocket(): typeof WebSocket {
 	return new Proxy(WebSocket, {
 		construct(_target, [uri, protos]) {
-			if (uri == wispUrl) {
+			if (isWispUrl(uri)) {
 				return new NativeWebSocket(uri, protos);
 			}
 
