@@ -9,7 +9,7 @@
 		"module": "ESNext",
 		"moduleResolution": "Bundler",
 		"allowSyntheticDefaultImports": true,
-		"declaration": true,
+		"declaration": false,
 		"noImplicitAny": false
 	},
 	"include": ["src"]
