@@ -331,8 +331,8 @@ export function createUI() {
                     <p id="save_status"><br /></p>
                     <p>Microsoft Accounts</p>
                     <select name="accounts" id="account_select" class="select">
-                        <option selected disabled>Choose an account</option>
-                        <option value="no-account">NONE</option>
+                        <option disabled>Choose an account</option>
+                        <option value="no-account" selected>NONE</option>
                     </select>
                     <p id="account_status"></p>
                     <div class="action">
@@ -426,9 +426,11 @@ export function createUI() {
 
 		if (hasTarget) {
 			accountSelect.value = targetValue;
-		} else if (targetValue) {
+		} else {
 			accountSelect.value = "no-account";
-			localStorage["wispcraft_last_used_account"] = "no-account";
+			if (targetValue) {
+				localStorage["wispcraft_last_used_account"] = "no-account";
+			}
 		}
 
 		removeButton.disabled =
